@@ -913,7 +913,7 @@ perform_installers() {
     fi
 
     # Without a terminal there is nobody to choose: list and stop, as slim does.
-    if [[ "${MOLE_TEST_MODE:-0}" != "1" ]] && [[ ! -t 0 || ! -t 1 ]]; then
+    if [[ "${MOLE_TEST_MODE:-0}" != "1" && "${PRISTINE_JSON:-false}" != "true" ]] && [[ ! -t 0 || ! -t 1 ]]; then # pristine-fork
         if [[ -t 1 ]]; then
             leave_alt_screen
             IN_ALT_SCREEN=0

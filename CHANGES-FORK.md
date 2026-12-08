@@ -5,7 +5,8 @@ licensed under GPL-3.0 (see [LICENSE](LICENSE)). It is a command-line engine mea
 inside a Mac app and driven as a separate program. It is not affiliated with or endorsed by Mole
 or its author.
 
-Upstream base: `tw93/mole` V1.70.0 + 7 commits (`70e2e3e7`, merged 2026-11-08). Before that, V1.67.0 + 36 (`f72e97f7`), and v1.56.0 (`50790e8a`).
+Upstream base: `tw93/mole` V1.76.0 (`bea2c138`, merged 2026-12-08; the release tag only, none of the
+commits after it). Before that, V1.70.0 + 7 (`70e2e3e7`), V1.67.0 + 36 (`f72e97f7`), and v1.56.0 (`50790e8a`).
 
 ## Modifications
 
@@ -23,6 +24,7 @@ Upstream base: `tw93/mole` V1.70.0 + 7 commits (`70e2e3e7`, merged 2026-11-08). 
 | 2026-11-10 | Protected folders (the data dirs and `PRISTINE_PROTECT_PATHS`) are matched without case (`pristine_path_protected`): uninstall builds some paths from the app's name, so on a case-insensitive volume `…/Application Support/Obsidian` is the folder protected as `…/obsidian`, and it was removed |
 | 2026-11-10 | Fix: "Edge" is no longer a channel name like "Beta" (`find_app_files`, `_mole_app_family_suffixes`, `_uninstall_strip_version_suffix_into`), so "Microsoft Edge" isn't shortened to "Microsoft" and uninstalling it no longer claims Microsoft's shared folders (Office, Teams, AutoUpdate). A shortened name that is a company's shared folder name is never used either (`pristine_shared_vendor_name`). Upstream bug |
 | 2026-11-10 | Fix: Notification Center cleanup (`opt_notification_cleanup`) compared `delivered_date`, seconds from 2001, with a Unix-time cutoff, so every notification counted as older than 30 days and all were deleted. The cutoff now subtracts `strftime('%s','2001-01-01')`, as the CoreDuet task does. Upstream bug |
+| 2026-12-08 | Upstream merge to V1.76.0. `installer --json` lists and removes again: upstream now stops without a terminal before its menu, which `--json` replaces (one hook condition), and reports freed space as `estimated_freed_bytes`. `uninstall --json` keeps an app's settings and saved data unless `--with-data` is passed (`--keep-data` is added when neither data flag is): upstream's new default ticks the data keyed by the bundle id, which a caller without a terminal can't untick, so removal without the flag took data the caller meant to keep. The User Library's longer `analyze --json` bound moved to the row's deadline (`pristineOverviewRowTimeout`), since upstream now bounds each JSON row with its own `duTimeout` context and gives the du inside it `overviewDuTimeout` (5 min); `scanner.go` has no fork lines any more |
 | 2026-11-10 | `clean --json --dry-run` lists a tool's own cleanup as an `item` row: `brew cleanup` (keyed by `<prefix>/Cellar`, sized from its dry run without the cache files the Homebrew cache row already lists), `npm cache clean`, pip, uv, Corepack, pnpm, bun, mise, conda, Nix, Go, GitHub CLI, Docker prunes and `tart prune` (each keyed by the folder its step already checks against the whitelist). Upstream shows these only as a "would clean" line, so they couldn't be seen or turned off; excluding the row's path skips the step through that same check, and `brew cleanup` gets a check on its Cellar key (`pristine_tool_row`, `pristine_homebrew_row`, `pristine_homebrew_kept`) |
 
 ## Releases
@@ -85,19 +87,25 @@ Rule: **fork logic lives in fork-only files; shared files only get hook lines.**
 | `lib/core/sudo.sh` | 3 lines at the `osascript` dialog | title from `PRISTINE_DIALOG_TITLE` (sanitized; default "Mole", `pristine` sets "cleaner-cli") |
 | `lib/core/base.sh` | 1 `source .../lib/pristine/paths.sh` line | load the data-dir overrides for every command |
 | `lib/core/app_protection.sh` | 1 line in `should_protect_path` | data dirs and `PRISTINE_PROTECT_PATHS` are never cleaned |
+| `lib/core/app_protection.sh`, `lib/uninstall/batch.sh` | "Edge" left out of the three channel-suffix lists (`_mole_app_family_suffixes` has a `# pristine-fork:` line above it; the `version_suffixes` lists in `find_app_files` and `_uninstall_strip_version_suffix_into` are untagged) | "Microsoft Edge" isn't shortened to "Microsoft"; `tests/pristine_uninstall_vendor.bats` fails if a merge restores it |
 | `lib/core/app_protection.sh` | 1 condition in `find_app_files`'s base-name block | a shortened name that is a company's shared folder name claims nothing (`pristine_shared_vendor_name`) |
 | `lib/clean/dev.sh` | 1 line in each dry-run branch of `clean_tool_cache`, `clean_github_cli_cache`, `clean_go_cache_root`, `clean_dev_mise`, `clean_docker_unused_data` | the step is a preview row (`pristine_tool_row`) |
 | `lib/clean/brew.sh` | 1 line after the dry-run cleanup preview, 1 line after `brew_cleanup_ran_recently` in the real run | `brew cleanup` is a preview row keyed by the Cellar (`pristine_homebrew_row`) and doesn't run when that row is excluded (`pristine_homebrew_kept`) |
 | `lib/clean/user.sh` | 1 line in `clean_tart_caches`'s dry-run branch | `tart prune` is a preview row |
 | `lib/clean/project.sh` | 1 line in the non-interactive selection of `clean_project_artifacts` | a recent row listed in `--only-from` is selected (`pristine_purge_picked_recent`) |
+| `bin/installer.sh` | 1 condition in `perform_installers`'s "without a terminal, list and stop" check | `--json` replaces the menu, so it goes on to the fork's selection instead of stopping (upstream since V1.71) |
 | `lib/uninstall/batch.sh` | 1 line in `_batch_preview_and_confirm` | `--json` with `--yes` or `--dry-run` confirms the batch; upstream otherwise needs a terminal |
 | `mole`, `bin/*.sh`, `lib/*/*.sh`, `cmd/analyze/cache.go`, `cmd/analyze/oplog.go`, `cmd/status/prefs.go` | each hard-coded `~/.config/mole`, `~/.cache/mole`, `~/Library/Logs/mole` | `${PRISTINE_<KIND>_DIR:-<upstream path>}`; `tests/pristine_data_dirs.bats` fails if a merge adds an unrouted one |
-| `cmd/analyze/json.go` | 3 lines: the JSON directory scan, the overview's stored-size lookup and its row measurement call `pristineScanDirectoryForJSON`, `pristineCachedOverviewMeasurement`, `pristineMeasureOverviewSize` | `--refresh`; the User Library row's longer bound and storage |
-| `cmd/analyze/scanner.go` | 2 lines: `context.WithTimeout(ctx, duTimeout)` → `pristineDuTimeout(ctx)` in `measureOverviewSizeWithPublication` and `runDuSize` | the bound reaches `du`; `TestPristineDuBoundsInScannerAreHooked` fails if a merge adds an unrouted one |
+| `cmd/analyze/json.go` | 4 lines: the JSON directory scan, the overview's stored-size lookup, its row deadline and its row measurement call `pristineScanDirectoryForJSON`, `pristineCachedOverviewMeasurement`, `pristineOverviewRowTimeout`, `pristineMeasureOverviewSize` | `--refresh`; the User Library row's longer bound and storage; `TestPristineOverviewRowDeadlineIsHooked` fails if a merge moves the row deadline |
+| `cmd/analyze/overview_timeout_test.go` | 1 line in `TestJSONOverviewKeepsThePerFolderDuTimeout`: a fresh `HOME`, so its fixture isn't the User Library | upstream's test of the 30 s row limit, which the fork lengthens for that one row |
+| `lib/clean/caches.sh`, `lib/clean/hints.sh`, `lib/clean/purge_shared.sh` | the `purge_paths` path in `discover_project_cache_roots`, the artifact hint and `mole_purge_read_paths_config` | `${PRISTINE_CONFIG_DIR:-…}` (data dirs, below) |
 | `.gitignore` | `/dist/` | ignore bundle output |
 
-`bin/uninstall.sh` sources its fork file relative to `BASH_SOURCE`, not `SCRIPT_DIR`: the
-upstream libraries it loads first reassign `SCRIPT_DIR`.
+`bin/uninstall.sh` sources its fork file from `_MOLE_CORE_DIR` (`lib/core`, set by
+`common.sh`), not `SCRIPT_DIR`: the upstream libraries it loads first reassign `SCRIPT_DIR`, and
+upstream's tests run a copy of `bin/uninstall.sh` from a temporary folder, where a path relative
+to the script itself doesn't exist (16 upstream uninstall tests failed that way before
+2026-12-08).
 
 ### Upstream names the fork depends on
 
@@ -105,11 +113,11 @@ upstream libraries it loads first reassign `SCRIPT_DIR`.
 |---|---|---|
 | all | `log_operation`, `ensure_sudo_session` (only under `--json` without `--admin`), `show_*_help` | `WHITELIST_PATTERNS`, `adopt_sudo_session` |
 | clean | `start_cleanup`, `perform_cleanup`, `start_section` | `emit_deduplicated_dry_run_ledger`, `CLEAN_PREVIEW_LEDGER_FILE`, `CURRENT_SECTION`, `DRY_RUN`, `SYSTEM_CLEAN`, `total_size_cleaned`, `files_cleaned`, `total_items`, `DRY_RUN_TOTAL_PARTIAL`, `MOLE_CLEAN_SIZING_TIMEOUTS` |
-| installer | `perform_installers`, `show_installer_menu` (replaced), `record_installer_delete_failure` | `INSTALLER_PATHS`, `INSTALLER_SIZES`, `INSTALLER_SOURCES`, `MOLE_SELECTION_RESULT`, `total_deleted`, `total_size_freed_kb`, `total_delete_failed`, `INSTALLER_EXIT_*`; `--json` feeds one newline on stdin as the final confirmation's Enter (upstream now reads EOF there as cancel) |
+| installer | `perform_installers`, `show_installer_menu` (replaced), `record_installer_delete_failure` | `INSTALLER_PATHS`, `INSTALLER_SIZES`, `INSTALLER_SOURCES`, `MOLE_SELECTION_RESULT`, `total_deleted`, `estimated_freed_bytes` (allocated blocks of files with one link; was `total_size_freed_kb` before V1.76), `total_delete_failed`, `INSTALLER_EXIT_*`; `--json` feeds one newline on stdin as the final confirmation's Enter (upstream now reads EOF there as cancel) |
 | purge | `start_purge`, `perform_purge`, `mole_purge_is_cloud_synced_path`, `log_operation_session_end`, `is_path_whitelisted` (`--only-from`) | per-item locals of `clean_project_artifacts`: `item`, `size_kb`, `size_unknown`, `is_recent`, `activity_state`, `project_root`, `artifact_type`; `PURGE_SEARCH_PATHS`, `PURGE_RUN_OUTCOME`, `PURGE_UNKNOWN_SIZE_COUNT` |
 | optimize | `execute_optimization`, `optimize_outcomes_reset`, `show_system_health`, `show_optimization_summary` | `MOLE_OPTIMIZE_ACTIONS`, `MOLE_OPTIMIZE_HEALTH_NAMES`, `MOLE_OPTIMIZE_RESULT_*`, `MOLE_OPTIMIZE_OUTCOME_*`, `MOLE_OPTIMIZE_SUDO_AVAILABLE`, `OPTIMIZE_*` stats |
-| analyze (Go) | none wrapped; calls `measureOverviewSize`, `loadOverviewCachedMeasurement`, `storeOverviewMeasurement`, `overviewMeasurementStorable`, `scanPathConcurrentAllEntries`, `scanPathConcurrentWithLimiter`, `scanCacheBypass`, `newScanPublication` | `duTimeout`, `scanState` values; the compiler catches a rename |
-| uninstall | `uninstall_list_apps` and `match_apps_by_name` (replaced), `_batch_scan_app_details`, `_batch_render_summary`, `_mole_delete_log` | `apps_data`, `selected_apps`, `scan_applications`, `load_applications`; batch locals `app_details` (field order), `blocked_apps`, `manual_removal_apps`, `success_count`, `failed_count`, `total_size_freed`, `failed_items`, `running_at_uninstall_apps`; the batch confirmation in `_batch_preview_and_confirm` accepts only a terminal, so one hook line skips it when `PRISTINE_UNINSTALL_CONFIRMED` is set (`--json` with `--yes` or `--dry-run`) |
+| analyze (Go) | none wrapped; calls `measureOverviewSize`, `loadOverviewCachedMeasurement`, `storeOverviewMeasurement`, `overviewMeasurementStorable`, `scanPathConcurrentAllEntries`, `scanPathConcurrentWithLimiter`, `scanCacheBypass`, `newScanPublication` | `duTimeout`, `overviewDuTimeout` (must stay at least the Library row's 3 minutes; a fork test checks), `scanState` values; the compiler catches a rename |
+| uninstall | `uninstall_list_apps` and `match_apps_by_name` (replaced), `_batch_scan_app_details`, `_batch_render_summary`, `_mole_delete_log` | `apps_data`, `selected_apps`, `scan_applications`, `load_applications`; batch locals `app_details` (field order), `blocked_apps`, `manual_removal_apps`, `success_count`, `failed_count`, `total_size_freed`, `failed_items`, `running_at_uninstall_apps`; the batch confirmation in `_batch_preview_and_confirm` accepts only a terminal, so one hook line skips it when `PRISTINE_UNINSTALL_CONFIRMED` is set (`--json` with `--yes` or `--dry-run`); upstream's `--with-data` / `--keep-data` flags (`MOLE_UNINSTALL_WITH_DATA`) |
 
 ### Branches
 
@@ -124,8 +132,9 @@ upstream libraries it loads first reassign `SCRIPT_DIR`.
 git config merge.ours.driver true   # once per clone (keeps our README.md)
 # Sync `main` first: GitHub's "Sync fork", or
 #   git fetch upstream && git switch main && git merge --ff-only upstream/main && git push
-git switch pristine/main
-git merge main                   # merge, not rebase: keeps fork history and tags intact
+git switch -c pristine/upstream-X.Y pristine/main
+git merge --no-ff VX.Y.Z         # a release tag, not main: commits after the release stay out
+                                 # merge, not rebase: keeps fork history and tags intact
                                  # docs/img conflict? → git rm docs/img/<file>
 git grep -n 'pristine-fork'      # hook lines still in place?
 MOLE_TEST_NO_AUTH=1 bats tests/pristine_*.bats   # pristine_data_dirs.bats lists new state paths to route
@@ -189,7 +198,7 @@ ignored. An unreadable file or an invalid line aborts with exit 1 before anythin
 | `installer [--dry-run]` | `--json --exclude-from --only-from` (lists need `--json`) | The menu is replaced: all candidates minus excluded, or only listed ones. Upstream's identity + size re-check runs before each delete. Deletes are permanent unless `MOLE_DELETE_MODE=trash`. |
 | `purge (--dry-run \| --yes) [--include-empty]` | `--json --exclude-from --only-from` | Upstream's unattended rule stays for everything not listed: artifacts modified within 7 days (or with uncertain activity) and cloud-synced ones are **never** removed unattended. A recent artifact listed by exact path in `--only-from` counts as picked, as in upstream's menu; uncertain and cloud-synced ones stay refused even if listed. Every protection/identity/activity check still runs. |
 | `optimize [--dry-run]` | `--json --admin --skip-from FILE` | All tasks, minus task ids listed in `--skip-from` (recorded as `skipped`). Task ids are in the `start` event. |
-| `uninstall --list` / `uninstall (--dry-run \| --yes) [--permanent] APP…` | `--json --admin --yes` | Under `--json`, `APP` is an exact bundle path or bundle id; any unmatched/ambiguous `APP` selects nothing (`error` event, exit 1). Removal needs `--yes`. Default is Trash. |
+| `uninstall --list` / `uninstall (--dry-run \| --yes) [--permanent] [--with-data] APP…` | `--json --admin --yes` | Under `--json`, `APP` is an exact bundle path or bundle id; any unmatched/ambiguous `APP` selects nothing (`error` event, exit 1). Removal needs `--yes`. Default is Trash. The app's settings and saved data are kept unless `--with-data` is given (upstream's `own` default, data keyed by the bundle id, doesn't apply under `--json`). |
 
 Recommended flow: preview with `--dry-run --json`, let the user deselect, then run for real
 passing the deselection (`--exclude-from`, `--only-from`, `--skip-from`, or the chosen apps).

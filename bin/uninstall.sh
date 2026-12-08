@@ -30,7 +30,7 @@ source "$SCRIPT_DIR/../lib/ui/menu_paginated.sh"
 source "$SCRIPT_DIR/../lib/ui/app_selector.sh"
 source "$SCRIPT_DIR/../lib/uninstall/steam.sh"
 source "$SCRIPT_DIR/../lib/uninstall/batch.sh"
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/pristine/uninstall.sh" # pristine-fork
+source "$_MOLE_CORE_DIR/../pristine/uninstall.sh" # pristine-fork
 
 # State
 selected_apps=()

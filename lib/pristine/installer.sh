@@ -122,5 +122,5 @@ pristine_installer_emit_summary() {
     if [[ -n "${INSTALLER_SCAN_FAILURE_PATH:-}" ]]; then
         scan_failure=$(pristine_json_str "$INSTALLER_SCAN_FAILURE_PATH")
     fi
-    pristine_json_emit "{\"type\":\"summary\",\"dry_run\":$(pristine_mole_dry_run_json),\"status\":\"$status\",\"exit_code\":$(pristine_json_int "$rc"),\"candidates\":${#INSTALLER_PATHS[@]},\"selected\":$PRISTINE_INSTALLER_SELECTED,\"removed\":$(pristine_json_int "${total_deleted:-0}"),\"size_kb\":$(pristine_json_int "${total_size_freed_kb:-0}"),\"failed\":$(pristine_json_int "${total_delete_failed:-0}"),\"scan_failure_path\":$scan_failure}"
+    pristine_json_emit "{\"type\":\"summary\",\"dry_run\":$(pristine_mole_dry_run_json),\"status\":\"$status\",\"exit_code\":$(pristine_json_int "$rc"),\"candidates\":${#INSTALLER_PATHS[@]},\"selected\":$PRISTINE_INSTALLER_SELECTED,\"removed\":$(pristine_json_int "${total_deleted:-0}"),\"size_kb\":$(pristine_json_int "$(((${estimated_freed_bytes:-0} + 1023) / 1024))"),\"failed\":$(pristine_json_int "${total_delete_failed:-0}"),\"scan_failure_path\":$scan_failure}"
 }
