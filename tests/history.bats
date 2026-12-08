@@ -299,6 +299,57 @@ assert sorted(s["command"] for s in sessions) == ["clean", "clean-dry-run"], ses
     ! grep -q "session started" "$log_file" 2> /dev/null || { cat "$log_file"; return 1; }
 }
 
+@test "mo history keeps the final deletion row without a newline" {
+    local last_path=$'/tmp/last\\path\tname  '
+    {
+        printf '2026-05-24T10:00:00+0000\ttrash\t4\tok\t/tmp/first\n'
+        printf '\n\t\t\nmalformed\ttrash\t4\n'
+        printf '2026-05-24T10:00:02+0000\tpermanent\t12\tdry-run\t%s' "$last_path"
+    } > "$HOME/Library/Logs/mole/deletions.log"
+
+    run env HOME="$HOME" "$PROJECT_ROOT/mole" history --json
+    [ "$status" -eq 0 ]
+    printf '%s\n' "$output" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)["deletions"]
+assert rows == [
+    {"timestamp": "2026-05-24T10:00:02+0000", "mode": "permanent",
+     "size_kb": 12, "status": "dry-run", "path": sys.argv[1]},
+    {"timestamp": "2026-05-24T10:00:00+0000", "mode": "trash",
+     "size_kb": 4, "status": "ok", "path": "/tmp/first"},
+], rows
+' "$last_path"
+}
+
+@test "bounded deletion history keeps the newest valid rows in file order" {
+    local audit_log="$HOME/Library/Logs/mole/deletions.log"
+    local i
+    for i in 1 2 3 4 5 6 7; do
+        printf 't%s\tm%s\t%s\ts%s\tp%s\n' "$i" "$i" "$i" "$i" "$i"
+        printf 'ignored\tshort\n'
+    done > "$audit_log"
+    printf 't8\tm8\t8\ts8\tp8' >> "$audit_log"
+
+    run env PROJECT_ROOT="$PROJECT_ROOT" AUDIT_LOG="$audit_log" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/history.sh"
+for limit in 1 3 4 8 20; do
+    history_load_deletions "$AUDIT_LOG" "$limit"
+    count=$limit
+    [[ $count -le 8 ]] || count=8
+    [[ ${#HISTORY_DELETE_TIMESTAMPS[@]} -eq $count ]] || exit 1
+    for ((i = 0; i < count; i++)); do
+        n=$((9 - count + i))
+        [[ ${HISTORY_DELETE_TIMESTAMPS[i]} == "t$n" && ${HISTORY_DELETE_MODES[i]} == "m$n" &&
+            ${HISTORY_DELETE_SIZE_KB[i]} == "$n" && ${HISTORY_DELETE_STATUSES[i]} == "s$n" &&
+            ${HISTORY_DELETE_PATHS[i]} == "p$n" ]] || exit 1
+    done
+done
+history_load_deletions "$AUDIT_LOG"
+[[ ${#HISTORY_DELETE_PATHS[@]} -eq 8 ]]
+BASH
+    [ "$status" -eq 0 ]
+}
+
 @test "mo history --json escapes unusual path characters" {
     : > "$HOME/Library/Logs/mole/operations.log"
     weird_path=$'/tmp/unicode-\xe9\x9b\xaa-quote"slash\\tab\tbackspace\bformfeed\fend'
@@ -650,6 +701,61 @@ assert sum(s["operation_count"] for s in sessions) == 3, sessions
 '
 }
 
+@test "operation lines with a non-ASCII prefix are never folded into a count record" {
+    # awk splits bytes and Bash splits characters of the user locale, where a
+    # "]" byte can end a GBK or Shift-JIS character. Such a line must reach the
+    # line parser whole; an ASCII run with the same shape is still folded.
+    run /bin/bash -c '
+        source "$1/lib/core/history.sh"
+        printf "[t\\x81] [clean] REMOVED a\n[t\\x81] [clean] TRASHED b\n" | history_condense_operations_log | LC_ALL=C cut -c1 | tr -d "\n"
+        printf " "
+        printf "[t] [clean] REMOVED a\n[t] [clean] TRASHED b\n" | history_condense_operations_log | LC_ALL=C cut -c1 | tr -d "\n"
+    ' _ "$PROJECT_ROOT"
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    [[ "$output" == "LL LC" ]] || { echo "got: $output"; return 1; }
+}
+
+@test "condensed operation runs count every action and keep breaks the line parser would see" {
+    # history_condense_operations_log folds a run of same-identity lines into
+    # one count record. Lines no parser reads may sit inside a run, while an
+    # irregular line naming another run and lines with an invalid identity
+    # must not be folded into the active session.
+    {
+        printf '%s\n' '# ========== clean run=a session started at 2026-05-24 10:00:00 =========='
+        printf '%s\n' '[2026-05-24 10:00:01] [clean run=a] REMOVED /tmp/1'
+        printf '2026-05-24T10:00:01Z\tclean\tREMOVED\t/tmp/tsv-row-no-parser-reads\n'
+        printf '\n'
+        printf '%s\n' '[2026-05-24 10:00:02] [clean run=a] TRASHED /tmp/2'
+        printf '%s\n' '[2026-05-24 10:00:03] [clean run=a] SKIPPED /tmp/3'
+        printf '%s\n' '[2026-05-24 10:00:03]] [purge run=b] REMOVED /tmp/irregular'
+        printf '%s\n' '[2026-05-24 10:00:04] [clean run=a] FAILED /tmp/4'
+        printf '%s\n' '[2026-05-24 10:00:05] [clean run=a] REBUILT /tmp/5'
+        printf '%s\n' '[2026-05-24 10:00:06] [clean run=a] TASK_FAILED task'
+        printf '%s\n' '[2026-05-24 10:00:07] [clean run=a] WEIRD /tmp/6'
+        printf '[2026-05-24 10:00:07] [clean run=a] REMOVED\r\n'
+        printf '%s\n' '[2026-05-24 10:00:08] [clean run=bad id] REMOVED /tmp/ignored-1'
+        printf '%s\n' '[2026-05-24 10:00:08] [clean run=bad id] REMOVED /tmp/ignored-2'
+        printf '%s\n' '[2026-05-24 10:00:09] [clean run=a] REMOVED /tmp/7'
+        printf '%s\n' '[2026-05-24 10:00:09] [clean run=a] REMOVED /tmp/8'
+        printf '%s\n' '# ========== clean run=a session ended at 2026-05-24 10:01:00, 3 items, 3KB =========='
+        printf '%s' '[2026-05-24 10:02:00] [clean run=a] REMOVED /tmp/after-end-no-newline'
+    } > "$HOME/Library/Logs/mole/operations.log"
+
+    run env HOME="$HOME" "$PROJECT_ROOT/mole" history --json
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | python3 -c '
+import json, sys
+sessions = json.load(sys.stdin)["sessions"]
+assert len(sessions) == 3, sessions
+first, purge, later = sorted(sessions, key=lambda s: (s["started_at"], s["command"]))
+assert first["run_id"] == "a" and first["ended_at"] == "2026-05-24 10:01:00", first
+assert first["actions"] == {"removed": 3, "trashed": 1, "skipped": 1, "failed": 1, "rebuilt": 1, "other": 2}, first
+assert first["failed_tasks"] == 1 and first["operation_count"] == 10, first
+assert purge["run_id"] == "b" and purge["actions"]["removed"] == 1 and purge["operation_count"] == 1, purge
+assert later["run_id"] == "a" and later["ended_at"] == "" and later["operation_count"] == 1, later
+'
+}
+
 @test "uninstall signal cleanup ends its run once" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_SKIP_MAIN=1 \
         /bin/bash --noprofile --norc <<'EOF'
@@ -668,6 +774,36 @@ assert len(sessions) == 1, sessions
 assert sessions[0]["run_id"] and sessions[0]["ended_at"], sessions
 assert sessions[0]["attribution"] == "run", sessions
 assert sessions[0]["actions"]["skipped"] == 1, sessions
+'
+}
+
+@test "purge ends its run when nothing is purged" {
+    local outcome
+    for outcome in no_candidates cancelled scan_failed; do
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_SKIP_MAIN=1 \
+            OUTCOME="$outcome" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/purge.sh"
+clean_project_artifacts() { PURGE_RUN_OUTCOME="$OUTCOME"; }
+start_purge
+rc=0
+perform_purge < /dev/null || rc=$?
+printf 'RC=%s\n' "$rc"
+EOF
+        [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+        if [[ "$outcome" == scan_failed ]]; then
+            [[ "$output" == *"RC=1"* ]] || { echo "$output"; return 1; }
+        else
+            [[ "$output" == *"RC=0"* ]] || { echo "$output"; return 1; }
+        fi
+    done
+    run env HOME="$HOME" "$PROJECT_ROOT/mole" history --json
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    printf '%s\n' "$output" | python3 -c '
+import json, sys
+sessions = json.load(sys.stdin)["sessions"]
+assert [s["command"] for s in sessions] == ["purge"] * 3, sessions
+assert all(s["run_id"] and s["ended_at"] for s in sessions), sessions
 '
 }
 

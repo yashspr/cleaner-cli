@@ -1529,6 +1529,11 @@ EOF
         should_protect_path '$HOME/Library/Caches/camoufox/Camoufox.app' || exit 1
         should_protect_path '$HOME/Library/Caches/Cypress' || exit 1
         should_protect_path '$HOME/Library/Caches/Cypress/13.6.0/Cypress.app' || exit 1
+        should_protect_path '$HOME/.cache/puppeteer' || exit 1
+        should_protect_path '$HOME/.cache/puppeteer/chrome-headless-shell/mac_arm-156.0.8078.47/chrome-headless-shell' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier/arc/https/github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%252B9/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13_9.tar.gz/jdk-21.0.13+9/Contents/Home/bin/java' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.16/scala-library-2.13.16.jar' || exit 1
         should_protect_path '$HOME/Library/Caches/com.apple.homed/state'
         should_protect_path '$HOME/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite'
         should_protect_path '$HOME/Library/Preferences/com.paceap.eden.iLokLicenseManager.plist'
@@ -1537,6 +1542,36 @@ EOF
         should_protect_data 'com.native-instruments.NativeAccess'
         ! should_protect_path '$HOME/Library/Application Support/Example/Cache/item'
     "
+    [ "$status" -eq 0 ]
+}
+
+@test "should_protect_path keeps Playwright MCP profiles but lets their cache leaves go" {
+    run /bin/bash -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        mcp='$HOME/Library/Caches/ms-playwright-mcp'
+        should_protect_path \"\$mcp\" || exit 1
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4\" || exit 2
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cookies\" || exit 3
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Local Storage/leveldb/000003.log\" || exit 4
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cache\" || exit 5
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/x/Default/Cache/data\" || exit 6
+        should_protect_path '$HOME/Library/Caches/ms-playwright-go/1.52.0/node' || exit 7
+        should_protect_path '$HOME/Library/Caches/ms-playwright/chromium-1248' || exit 8
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cache/Cache_Data\" || exit 9
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Code Cache/js\" || exit 10
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/GPUCache/data_0\" || exit 11
+    "
+    [ "$status" -eq 0 ]
+}
+
+@test "default whitelist keeps Playwright browsers without hiding Playwright MCP caches" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+WHITELIST_PATTERNS=("${DEFAULT_WHITELIST_PATTERNS[@]}")
+is_path_whitelisted "$HOME/Library/Caches/ms-playwright/chromium-1248" || exit 1
+! is_path_whitelisted "$HOME/Library/Caches/ms-playwright-mcp/mcp-chrome-1a2b3c4/Default/Cache/Cache_Data" || exit 2
+EOF
     [ "$status" -eq 0 ]
 }
 
@@ -1856,6 +1891,20 @@ EOF
     [ "$status" -eq 1 ]
 }
 
+@test "safe_find_delete refuses an age that is not plain whole days" {
+    local dir="$HOME/find-age-check"
+    mkdir -p "$dir"
+    touch -t 202001010000 "$dir/old.tmp"
+    local age
+    for age in 08 x 7d "a[0]" -1; do
+        run /bin/bash -c "source '$PROJECT_ROOT/lib/core/common.sh'; safe_find_delete '$dir' '*.tmp' '$age' 'f' 2>&1"
+        [ "$status" -eq 1 ] || { echo "age=$age $output"; rm -rf "$dir"; return 1; }
+        [[ "$output" == *"Invalid age"* ]] || { echo "age=$age $output"; rm -rf "$dir"; return 1; }
+        [ -e "$dir/old.tmp" ] || { echo "age=$age removed the file"; rm -rf "$dir"; return 1; }
+    done
+    rm -rf "$dir"
+}
+
 @test "safe_find_delete preserves scan signals in real and dry-run cleanup" {
     local dry_run signal
     for dry_run in 0 1; do
@@ -1966,6 +2015,66 @@ SCRIPT
     [ ! -s "$target_dir/trace.txt" ] || return 1
     [ -f "$target_dir/file1.log" ] || return 1
     [ -f "$target_dir/file2.log" ] || return 1
+}
+
+@test "a labeled safe_find_delete shows one row and counts it in the preview and a real run" {
+    local target_dir="$TEST_DIR/find-labeled"
+    mkdir -p "$target_dir"
+    printf 'old log\n' > "$target_dir/a.log"
+    printf 'old log\n' > "$target_dir/b.log"
+    printf 'new log\n' > "$target_dir/new.log"
+    touch -t 202601010000 "$target_dir/a.log" "$target_dir/b.log"
+
+    local mode
+    for mode in dry real; do
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" MODE="$mode" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+if [[ "$MODE" == dry ]]; then
+    export MOLE_DRY_RUN=1
+    DRY_RUN=true
+fi
+safe_remove() { printf 'REMOVE:%s\n' "${1##*/}"; }
+rc=0
+safe_find_delete "$TARGET_DIR" "*.log" 7 f "Old test logs" || rc=$?
+printf 'RC=%s FILES=%s ROWS=%s\n' "$rc" "$files_cleaned" "$total_items"
+SCRIPT
+        [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+        [[ "$output" == *"Old test logs"* ]] || { echo "$output"; return 1; }
+        [[ "$output" == *"RC=0 FILES=2 ROWS=1"* ]] || { echo "$output"; return 1; }
+        [[ "$output" != *"REMOVE:new.log"* ]] || return 1
+        if [[ "$mode" == dry ]]; then
+            [[ "$output" != *"REMOVE:"* ]] || return 1
+        else
+            [[ "$output" == *"REMOVE:a.log"* && "$output" == *"REMOVE:b.log"* ]] || { echo "$output"; return 1; }
+        fi
+    done
+}
+
+@test "the V1.36.3 aged sweep of ~/.claude/projects keeps every transcript folder" {
+    local projects="$HOME/.claude/projects"
+    local control="$TEST_DIR/aged-control"
+    mkdir -p "$projects/-Users-me-app" "$projects/-Users-me-old" "$control/old-dir"
+    touch "$projects/-Users-me-app/0b6c9f0e-1111-4222-8333-944455556666.jsonl"
+    touch -t 202601010000 "$projects/-Users-me-old" "$projects/-Users-me-app" "$control/old-dir"
+
+    # The exact call V1.36.3 shipped in clean_dev_misc, beside a control
+    # folder of the same age that ordinary policy does remove.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PROJECTS="$projects" CONTROL="$control" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+safe_find_delete "$PROJECTS" "*" 7 d || printf 'RC=%s\n' "$?"
+safe_find_delete "$CONTROL" "*" 7 d || printf 'RC=%s\n' "$?"
+# The same sweep one level up, aimed at an aged ~/.claude itself.
+touch -t 202601010000 "$HOME/.claude"
+safe_find_delete "$HOME" ".claude" 7 d || printf 'RC=%s\n' "$?"
+SCRIPT
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ ! -d "$control/old-dir" ] || { echo "control folder survived: $output"; return 1; }
+    [ -d "$projects/-Users-me-old" ] || return 1
+    [ -f "$projects/-Users-me-app/0b6c9f0e-1111-4222-8333-944455556666.jsonl" ]
 }
 
 @test "safe_sudo_find_delete dry run records targets once and tracks count (#1865)" {
@@ -2741,6 +2850,62 @@ SCRIPT
     [[ "$output" != *"REMOVED $target_file"* ]]
 }
 
+@test "safe_sudo_find_delete minute ages remove only files idle that long, at scan and recheck (#1994)" {
+    local target_dir="$TEST_DIR/sudo-minute-age-target"
+    local idle_file="$target_dir/CFNetworkDownload_idle.tmp"
+    local fresh_file="$target_dir/CFNetworkDownload_fresh.tmp"
+    mkdir -p "$target_dir"
+    touch "$idle_file" "$fresh_file"
+    touch -t "$(/bin/date -v-2H '+%Y%m%d%H%M.%S')" "$idle_file"
+    touch -t "$(/bin/date -v-10M '+%Y%m%d%H%M.%S')" "$fresh_file"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+_mole_privileged_path_has_mutable_ancestor() { return 1; }
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        test)
+            shift
+            command test "$@"
+            ;;
+        find)
+            shift
+            command find "$@"
+            ;;
+        xargs)
+            shift
+            command xargs "$@"
+            ;;
+        *) "$@" ;;
+    esac
+}
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "CFNetworkDownload_*.tmp" "60m" "f" "1" || rc=$?
+printf 'RC=%s\nCOUNT=%s\n' "$rc" "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}"
+bad=0
+safe_sudo_find_delete "$TARGET_DIR" "CFNetworkDownload_*.tmp" "60x" "f" "1" 2> /dev/null || bad=$?
+printf 'BAD=%s\n' "$bad"
+for leading_zero in 08 08m; do
+    bad=0
+    safe_sudo_find_delete "$TARGET_DIR" "CFNetworkDownload_*.tmp" "$leading_zero" "f" "1" 2> /dev/null || bad=$?
+    printf 'BAD_%s=%s\n' "$leading_zero" "$bad"
+done
+SCRIPT
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"COUNT=1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"BAD=1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"BAD_08=1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"BAD_08m=1"* ]] || { echo "$output"; return 1; }
+    [[ ! -e "$idle_file" ]] || return 1
+    [[ -e "$fresh_file" ]]
+}
+
 @test "safe_sudo_find_delete keeps a path replaced after identity capture" {
     local target_dir="$TEST_DIR/sudo-identity-replace-target"
     local target_file="$target_dir/old.log"
@@ -3098,6 +3263,71 @@ assert sessions[0]["actions"]["removed"] == 2, sessions
 '
 }
 
+@test "safe_sudo_find_delete reports the size of the batch files the worker removed (#2092)" {
+    local target_dir="$TEST_DIR/sudo-batch-size-target"
+    mkdir -p "$target_dir"
+    /usr/bin/head -c 8192 /dev/urandom > "$target_dir/kept.log"
+    /usr/bin/head -c 20480 /dev/urandom > "$target_dir/gone.log"
+    touch "$target_dir/whitelisted.log"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+_mole_privileged_path_has_mutable_ancestor() { return 1; }
+WHITELIST_PATTERNS=("$TARGET_DIR/whitelisted.log")
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        test)
+            shift
+            command test "$@"
+            ;;
+        find)
+            printf '%s\0' "$TARGET_DIR/kept.log" "$TARGET_DIR/gone.log" "$TARGET_DIR/whitelisted.log"
+            ;;
+        xargs)
+            # The worker keeps kept.log, as it does when an identity changed,
+            # and confirms gone.log, so a size taken by position is wrong.
+            local record rest path
+            while IFS= read -r -d '' record; do
+                rest=${record#*:}
+                rest=${rest#*:}
+                path=${rest#*:}
+                [[ "$path" != */kept.log ]] || continue
+                /bin/rm -f -- "$path" || return 1
+                printf '%s\0' "$path"
+            done
+            ;;
+        *) "$@" ;;
+    esac
+}
+kept_kb=$(du -sk "$TARGET_DIR/kept.log" | awk '{print $1}')
+expected_kb=$(du -sk "$TARGET_DIR/gone.log" | awk '{print $1}')
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" "1" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\nEXPECTED_KB=%s\nKEPT_KB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}" \
+    "$expected_kb" "$kept_kb"
+[[ -e "$TARGET_DIR/kept.log" ]] && echo "KEPT_SURVIVED" || echo "KEPT_REMOVED"
+[[ -e "$TARGET_DIR/gone.log" ]] && echo "GONE_SURVIVED" || echo "GONE_REMOVED"
+SCRIPT
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # One of two batched files is confirmed, so the batch reports status 1.
+    [[ "$output" == *"RC=1"* ]] || return 1
+    [[ "$output" == *"COUNT=1"* ]] || return 1
+    [[ "$output" == *"KEPT_SURVIVED"* ]] || return 1
+    [[ "$output" == *"GONE_REMOVED"* ]] || return 1
+    local kb expected_kb kept_kb
+    kb=$(printf '%s\n' "$output" | sed -n 's/^KB=//p')
+    expected_kb=$(printf '%s\n' "$output" | sed -n 's/^EXPECTED_KB=//p')
+    kept_kb=$(printf '%s\n' "$output" | sed -n 's/^KEPT_KB=//p')
+    [[ "$expected_kb" =~ ^[0-9]+$ && "$expected_kb" != "$kept_kb" ]] || return 1
+    [ "$kb" = "$expected_kb" ]
+}
+
 @test "safe_sudo_find_delete reports a failed batch without logging REMOVED" {
     local target_dir="$TEST_DIR/sudo-batch-lapsed"
     local script="$TEST_DIR/sudo-batch-lapsed-test.sh"
@@ -3366,6 +3596,134 @@ SCRIPT
     [[ "$output" != *"SUDO:-n rm"* ]] || return 1
 }
 
+@test "safe_sudo_find_delete reports the size it removes below a user-writable parent (#2092)" {
+    local target_dir="$TEST_DIR/sudo-mutable-size"
+    local script="$TEST_DIR/sudo-mutable-size-test.sh"
+    mkdir -p "$target_dir"
+    /usr/bin/head -c 12288 /dev/urandom > "$target_dir/old.log"
+
+    cat > "$script" <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+sudo() {
+    [[ "${1:-}" == "-n" ]] || return 99
+    shift
+    case "${1:-}" in
+        test)
+            shift
+            command test "$@"
+            ;;
+        find) printf '%s\0' "$TARGET_DIR/old.log" ;;
+        xargs | rm)
+            echo "PRIVILEGED_DELETE"
+            return 99
+            ;;
+        *) "$@" ;;
+    esac
+}
+expected_kb=$(du -sk "$TARGET_DIR/old.log" | awk '{print $1}')
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\nEXPECTED_KB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}" "$expected_kb"
+[[ -e "$TARGET_DIR/old.log" ]] && echo "TARGET_SURVIVED" || echo "TARGET_REMOVED"
+SCRIPT
+    chmod +x "$script"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc "$script"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=0"* ]] || return 1
+    [[ "$output" == *"COUNT=1"* ]] || return 1
+    [[ "$output" == *"TARGET_REMOVED"* ]] || return 1
+    [[ "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
+    local kb expected_kb
+    kb=$(printf '%s\n' "$output" | sed -n 's/^KB=//p')
+    expected_kb=$(printf '%s\n' "$output" | sed -n 's/^EXPECTED_KB=//p')
+    [[ "$expected_kb" =~ ^[0-9]+$ && $expected_kb -gt 0 ]] || return 1
+    [ "$kb" = "$expected_kb" ]
+}
+
+@test "safe_sudo_find_delete stops on a signal while sizing below a user-writable parent (#2092)" {
+    local target_dir="$TEST_DIR/sudo-mutable-size-signal"
+    local script="$TEST_DIR/sudo-mutable-size-signal-test.sh"
+    local fake_stat="$TEST_DIR/fake-stat-signal"
+    mkdir -p "$target_dir"
+    printf 'log\n' > "$target_dir/old.log"
+    cat > "$fake_stat" <<'STAT'
+#!/bin/bash
+[[ "${1:-}" == "-f%b" ]] && exit 130
+exec /usr/bin/stat "$@"
+STAT
+    chmod +x "$fake_stat"
+
+    cat > "$script" <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+STAT_BSD="$FAKE_STAT"
+sudo() {
+    [[ "${1:-}" == "-n" ]] || return 99
+    shift
+    case "${1:-}" in
+        test) shift; command test "$@" ;;
+        find) printf '%s\0' "$TARGET_DIR/old.log" ;;
+        xargs | rm) echo "PRIVILEGED_DELETE"; return 99 ;;
+        *) "$@" ;;
+    esac
+}
+safe_remove() { echo "SAFE_REMOVE_CALLED"; return 0; }
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}"
+SCRIPT
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" FAKE_STAT="$fake_stat" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc "$script"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=130"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"COUNT=0"* && "$output" == *"KB=0"* ]] || return 1
+    [[ "$output" != *"SAFE_REMOVE_CALLED"* && "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
+    [[ -e "$target_dir/old.log" ]]
+}
+
+@test "safe_sudo_find_delete adds no size for a file it could not remove below a user-writable parent (#2092)" {
+    local target_dir="$TEST_DIR/sudo-mutable-size-refused"
+    local script="$TEST_DIR/sudo-mutable-size-refused-test.sh"
+    mkdir -p "$target_dir"
+    /usr/bin/head -c 12288 /dev/urandom > "$target_dir/old.log"
+
+    cat > "$script" <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+sudo() {
+    [[ "${1:-}" == "-n" ]] || return 99
+    shift
+    case "${1:-}" in
+        test) shift; command test "$@" ;;
+        find) printf '%s\0' "$TARGET_DIR/old.log" ;;
+        xargs | rm) echo "PRIVILEGED_DELETE"; return 99 ;;
+        *) "$@" ;;
+    esac
+}
+safe_remove() { return 1; }
+rc=0
+safe_sudo_find_delete "$TARGET_DIR" "*.log" "0" "f" || rc=$?
+printf 'RC=%s\nCOUNT=%s\nKB=%s\n' "$rc" \
+    "${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-unset}" "${MOLE_SAFE_SUDO_FIND_DELETE_KB:-unset}"
+SCRIPT
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET_DIR="$target_dir" \
+        MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 /bin/bash --noprofile --norc "$script"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"COUNT=0"* && "$output" == *"KB=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"PRIVILEGED_DELETE"* ]] || return 1
+    [[ -e "$target_dir/old.log" ]]
+}
+
 @test "safe_sudo_find_delete treats a user-owned 0555 parent as mutable" {
     local target_dir="$TEST_DIR/sudo-owner-mutable-parent"
     local script="$TEST_DIR/sudo-owner-mutable-parent-test.sh"
@@ -3527,19 +3885,48 @@ SCRIPT
     [[ "$output" == *"DELETE:$target_file"*"SCAN_RC=0 RC=0"* ]]
 }
 
-@test "safe_find_delete works when app protection is not loaded" {
+@test "safe_find_delete keeps files when app protection is not loaded" {
     local old_file="$TEST_DIR/file-ops-only.tmp"
     touch "$old_file"
     touch -t "$(/bin/date -v-8d '+%Y%m%d%H%M.%S' 2>/dev/null || date -d '8 days ago' '+%Y%m%d%H%M.%S')" "$old_file" 2>/dev/null || true
 
+    # Without should_protect_path the validator cannot prove a path is not
+    # protected, so it refuses instead of skipping the check.
     run /bin/bash --noprofile --norc <<EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/file_ops.sh"
+safe_find_delete "$TEST_DIR" "*.tmp" 7 "f" || true
+EOF
+    [ -e "$old_file" ] || { echo "$output"; return 1; }
+
+    # Positive control: the same call removes the file once protection loads.
+    run /bin/bash --noprofile --norc <<EOF
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/file_ops.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
 safe_find_delete "$TEST_DIR" "*.tmp" 7 "f"
 EOF
-
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [ ! -e "$old_file" ]
+}
+
+@test "validate_path_for_deletion refuses every path when protection rules are not loaded" {
+    local target="$HOME/Library/Caches/com.example.unloaded/cache.db"
+    run env TARGET="$target" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/file_ops.sh"
+rc=0
+validate_path_for_deletion "$TARGET" || rc=$?
+printf 'RC=%s REASON=%s\n' "$rc" "$_MOLE_VALIDATION_REASON"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+rc=0
+validate_path_for_deletion "$TARGET" || rc=$?
+printf 'LOADED_RC=%s\n' "$rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=1 REASON=protected"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"protection rules not loaded"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LOADED_RC=0"* ]]
 }
 
 @test "MOLE_* constants are defined" {
@@ -4040,6 +4427,200 @@ for grep_bin in /usr/bin/grep /opt/homebrew/opt/grep/libexec/gnubin/grep; do
     ! printf '%s\n' 'comXfoo-bar App (x)+[y]{1}^$|?*\z' | LC_ALL=C "$grep_bin" -qE -- "^${escaped}\$" 2> /dev/null ||
         { echo "$grep_bin treated . as a wildcard"; exit 1; }
 done
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+}
+
+@test "path protection property matrix rejects case, slash, dot, and credential mutations" {
+    # validate_path_for_deletion admits temp roots before its protection
+    # checks, so the HOME targets prove nothing from a checkout under them.
+    case "$HOME" in
+        /tmp/* | /private/tmp/* | /var/tmp/* | /private/var/tmp/* | /var/folders/* | /private/var/folders/*)
+            skip "HOME is under a temp root that validate_path_for_deletion admits"
+            ;;
+    esac
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+
+# Every protected target must be refused by validate_path_for_deletion across
+# APFS case-folding, redundant slashes, dot segments, and trailing slashes.
+targets=(
+    "$HOME/.claude/skills/my-skill"
+    "$HOME/.claude/plans/plan.md"
+    "$HOME/.claude/tasks/t1"
+    "$HOME/.claude/plugins/p1"
+    "$HOME/.claude/projects/proj1"
+    "$HOME/.codex/sessions/s1"
+    "$HOME/.codex/auth.json"
+    "$HOME/.codex/history.jsonl"
+    "$HOME/.codex/archived_sessions/s2"
+    "$HOME/.ssh/id_ed25519"
+    "$HOME/.gnupg/secring.gpg"
+    "$HOME/.aws/credentials"
+    "$HOME/.yarn/berry/cache/pkg.zip"
+    "$HOME/.jupyter/runtime/kernel.json"
+    "$HOME/.prometheus/data/wal"
+    "$HOME/.config"
+    "$HOME/.local/share"
+    "$HOME/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Application Support/Codex/state.db"
+    "/Applications/Finder.app"
+    "/Applications/Safari.app"
+    "/Library/Keychains/System.keychain"
+    "/System/Library/CoreServices"
+)
+
+to_upper() {
+    LC_ALL=C tr '[:lower:]' '[:upper:]' <<< "$1"
+}
+
+to_mixed() {
+    printf '%s' "$1" | awk '{
+        out = ""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            out = out ((i % 2 == 0) ? toupper(c) : tolower(c))
+        }
+        print out
+    }'
+}
+
+for target in "${targets[@]}"; do
+    upper=$(to_upper "$target")
+    mixed=$(to_mixed "$target")
+    doubled="${target//\////}"
+    dotted="${target//\//\/.\/}"
+    trailing="${target}/"
+
+    for variant in "$target" "$upper" "$mixed" "$doubled" "$dotted" "$trailing"; do
+        if validate_path_for_deletion "$variant" > /dev/null 2>&1; then
+            echo "BYPASS: validate_path_for_deletion accepted $variant (base: $target)"
+            exit 1
+        fi
+    done
+done
+
+# Non-existent account root with uppercase /USERS prefix must also be rejected.
+if validate_path_for_deletion "/USERS/nonexistent-account" > /dev/null 2>&1; then
+    echo "BYPASS: accepted uppercase account root"
+    exit 1
+fi
+
+# Legitimate user cache paths must remain allowed.
+mkdir -p "$HOME/Library/Caches/com.example.safeapp"
+validate_path_for_deletion "$HOME/Library/Caches/com.example.safeapp/item.cache" > /dev/null 2>&1 || {
+    echo "REGRESSION: legitimate cache path rejected"
+    exit 1
+}
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+}
+
+@test "custom tool root validator rejects poisoned MISE_CACHE_DIR, COREPACK_HOME, and CARGO_HOME" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+safe_clean() { echo "UNEXPECTED_CLEAN:$*"; exit 1; }
+
+mkdir -p "$HOME/Downloads" "$HOME/Documents" "$HOME/custom-unmarked"
+ln -s "$HOME/Documents" "$HOME/link-to-docs"
+
+poisoned_roots=(
+    "/"
+    "/tmp"
+    "/System/Library"
+    "/etc"
+    "$HOME"
+    "$HOME/"
+    "$HOME//Downloads"
+    "$HOME/./Downloads"
+    "$HOME/Downloads"
+    "$HOME/Documents"
+    "$HOME/Desktop"
+    "$HOME/Library"
+    "$HOME/Library/Application Support"
+    "$HOME/Library/Caches"
+    "$HOME/Library/Containers"
+    "$HOME/.ssh"
+    "$HOME/.aws"
+    "$HOME/.claude"
+    "$HOME/.codex"
+    "$HOME/foo/../Documents"
+    "$HOME/link-to-docs"
+    "$(LC_ALL=C tr '[:lower:]' '[:upper:]' <<< "$HOME/Downloads")"
+    "relative/path"
+    $'/\n/tmp/x'
+)
+
+for bad in "${poisoned_roots[@]}"; do
+    if _mole_validate_custom_tool_root "$bad" > /dev/null 2>&1; then
+        echo "BYPASS: _mole_validate_custom_tool_root accepted: $bad"
+        exit 1
+    fi
+
+    MISE_CACHE_DIR="$bad" clean_dev_mise
+    COREPACK_HOME="$bad" clean_corepack_cache
+
+    resolved=$(resolve_tool_home "$bad" "$HOME/.cargo")
+    [[ "$resolved" == "$HOME/.cargo" ]] || {
+        echo "BYPASS: resolve_tool_home did not fall back for $bad (got $resolved)"
+        exit 1
+    }
+done
+
+# Relocated COREPACK_HOME without Corepack structural markers must be skipped
+# when the corepack binary is absent.
+COREPACK_HOME="$HOME/custom-unmarked" clean_corepack_cache
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+}
+
+@test "custom tool root validator still accepts real relocated tool homes" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+safe_clean() { echo "CLEAN:$2|$1"; }
+
+mkdir -p "$HOME/.local/share/cargo" "$HOME/Library/Caches/mise" "$HOME/.local/share/corepack-home/v1"
+for good in "$HOME/.local/share/cargo" "$HOME/Library/Caches/mise" "$HOME/.local/share/corepack-home"; do
+    got=$(_mole_validate_custom_tool_root "$good") || { echo "REJECTED: $good"; exit 1; }
+    [[ "$got" == "$good" ]] || { echo "REWROTE: $good -> $got"; exit 1; }
+done
+[[ "$(resolve_tool_home "$HOME/.local/share/cargo" "$HOME/.cargo")" == "$HOME/.local/share/cargo" ]] ||
+    { echo "resolve_tool_home dropped a valid CARGO_HOME"; exit 1; }
+MISE_CACHE_DIR="$HOME/Library/Caches/mise" clean_dev_mise
+COREPACK_HOME="$HOME/.local/share/corepack-home" clean_corepack_cache
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:mise cache|$HOME/Library/Caches/mise/*"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:Corepack cache|$HOME/.local/share/corepack-home/v1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "home-relative protection holds when HOME is spelled with redundant slashes" {
+    run env HOME="$HOME//" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+real_home="${HOME%%/}"
+real_home="${real_home%/}"
+for target in "$real_home/.config" "$real_home/.local/share" "$real_home/Library/Application Support/Steam"; do
+    MOLE_UNINSTALL_MODE=1 should_protect_path "$target" || { echo "UNPROTECTED: $target with HOME=$HOME"; exit 1; }
+done
+if _mole_validate_custom_tool_root "$real_home/Downloads" > /dev/null 2>&1; then
+    echo "validator accepted Downloads with HOME=$HOME"; exit 1
+fi
 EOF
 
     [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }

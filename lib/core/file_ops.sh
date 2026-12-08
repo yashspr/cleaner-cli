@@ -243,7 +243,11 @@ _mole_user_cache_scope() {
     # stay outside this gate; they have their own process probes. The separator
     # is excluded so the caller can split this Bash-3.2-compatible record.
     [[ "$component" == *.* && "$component" != .* && "$component" != *"|"* ]] || return 1
-    printf '%s|%s\n' "$component" "$scope_type"
+    if [[ $# -gt 1 ]]; then
+        printf -v "$2" '%s|%s' "$component" "$scope_type"
+    else
+        printf '%s|%s\n' "$component" "$scope_type"
+    fi
     return 0
 }
 
@@ -900,6 +904,48 @@ _mole_container_cache_has_open_handle() {
     return 1
 }
 
+# Chromium and Electron apps hold <userData>/SingletonLock, a link to
+# "<host>-<pid>", while they run and remove it when they quit, so a live pid
+# means the Code Cache and GPUCache beside it are in use (Docker Desktop,
+# VS Code, T3 Code). Returns 0 while the app runs or the lock cannot be read,
+# 1 when there is no lock or its pid is gone. Lives here, not in a clean
+# module, because both the Application Support sweep and the Service Worker
+# cleaner ask it.
+app_support_dir_in_use() {
+    local lock="$1/SingletonLock"
+    [[ -L "$lock" ]] || return 1
+    local target="" pid=""
+    target=$(readlink "$lock" 2> /dev/null) || return 0
+    pid="${target##*-}"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]] || return 0
+    kill -0 "$pid" 2> /dev/null && return 0
+    # kill -0 also fails for a live process another user owns.
+    ps -p "$pid" > /dev/null 2>&1 && return 0
+    return 1
+}
+
+# A Chromium user-data root sits one to three folders below Application
+# Support (Vivaldi, Google/Chrome, Arc/User Data). Returns 0 while a
+# SingletonLock in any of those folders along the path names a live pid or
+# cannot be read, so a browser's own stores are left alone while it runs
+# (Mole Mac ProcessGuard.singletonLockOwner). Paths elsewhere return 1.
+app_support_path_held_by_singleton() {
+    local support="$HOME/Library/Application Support"
+    local rest="${1%/}"
+    case "$rest" in
+        "$support"/?*) rest="${rest#"$support"/}" ;;
+        *) return 1 ;;
+    esac
+    local folder="$support" depth
+    for depth in 1 2 3; do
+        folder="$folder/${rest%%/*}"
+        app_support_dir_in_use "$folder" && return 0
+        [[ "$rest" == */* ]] || break
+        rest="${rest#*/}"
+    done
+    return 1
+}
+
 # Return 0 when deletion must be refused (live owner or open cache handle).
 _mole_should_refuse_live_user_cache_path() {
     local path="$1"
@@ -907,7 +953,7 @@ _mole_should_refuse_live_user_cache_path() {
     _MOLE_CONTAINER_CACHE_PROBE_PARENT_ID=""
     _MOLE_CONTAINER_CACHE_PROBE_TARGET_ID=""
     local scope=""
-    scope=$(_mole_user_cache_scope "$path") || return 1
+    _mole_user_cache_scope "$path" scope || return 1
     local owner="${scope%%|*}"
     local scope_type="${scope#*|}"
 
@@ -1043,8 +1089,10 @@ _mole_path_is_within_existing_root() {
 # Deletion policy only. App/data protection stays in app_protection.sh.
 _mole_is_critical_deletion_path() {
     local path="$1"
+    local lower_path=""
+    mole_ascii_lowercase lower_path "$path"
 
-    case "$path" in
+    case "$lower_path" in
         # Homebrew (Intel) and user-installed software live here; individual
         # entries stay deletable. The Homebrew roots themselves are still
         # critical roots and must fall through to the deny arms below.
@@ -1056,17 +1104,17 @@ _mole_is_critical_deletion_path() {
             /dev | /dev/* | \
             /sbin | /sbin/* | \
             /usr | /usr/* | \
-            /System | /System/* | \
-            /Library | /Library/Apple | /Library/Apple/* | \
-            /Library/Application\ Support | \
-            /Library/Extensions | /Library/Extensions/* | \
-            /Library/Keychains | /Library/Keychains/* | \
-            /Applications | \
-            /Applications/Finder.app | /Applications/Finder.app/* | \
-            /Applications/Safari.app | /Applications/Safari.app/* | \
-            /Volumes | \
+            /system | /system/* | \
+            /library | /library/apple | /library/apple/* | \
+            /library/application\ support | \
+            /library/extensions | /library/extensions/* | \
+            /library/keychains | /library/keychains/* | \
+            /applications | \
+            /applications/finder.app | /applications/finder.app/* | \
+            /applications/safari.app | /applications/safari.app/* | \
+            /volumes | \
             /opt | /opt/homebrew | \
-            /Users | /Users/Shared | /Users/Guest | /Users/Guest/*)
+            /users | /users/shared | /users/guest | /users/guest/*)
             return 0
             ;;
         /private | /private/tmp)
@@ -1086,8 +1134,8 @@ _mole_is_critical_deletion_path() {
     # deletable. A single case glob cannot express "exactly one component
     # under /Users", so match one level here: this catches the empty-variable
     # collapse "/Users/$user/$leaf" -> "/Users/<name>" that would otherwise
-    # hand rm -rf an entire home directory.
-    if [[ "$path" == /Users/* && "$path" != /Users/*/* ]]; then
+    # hand rm -rf an entire home directory, including APFS case variants.
+    if [[ "$lower_path" == /users/* && "$lower_path" != /users/*/* ]]; then
         return 0
     fi
 
@@ -1191,6 +1239,13 @@ validate_path_for_deletion() {
     policy_path=$(_mole_normalize_deletion_policy_path "$path")
     _MOLE_VALIDATION_REASON="protected"
 
+    # Without the protection rules no path can be shown to be unprotected, so
+    # a caller that loaded file_ops.sh alone gets a refusal, never a skipped check.
+    if ! declare -F should_protect_path > /dev/null 2>&1; then
+        log_error "Path validation failed: protection rules not loaded: $path"
+        return 1
+    fi
+
     # Check symlink target if path is a symbolic link
     if [[ -L "$path" ]]; then
         local link_target
@@ -1256,7 +1311,7 @@ validate_path_for_deletion() {
                 log_error "Path validation failed: resolves into a critical system path: $path -> $resolved_path"
                 return 1
             fi
-            if declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$resolved_path"; then
+            if should_protect_path "$resolved_path"; then
                 _mole_record_uninstall_refusal "$path" protected
                 if [[ "${MO_DEBUG:-0}" == "1" ]]; then
                     log_warning "Path validation: resolves into a protected path: $path -> $resolved_path"
@@ -1363,16 +1418,14 @@ validate_path_for_deletion() {
     fi
 
     # Check if path is protected (keychains, system settings, etc)
-    if declare -f should_protect_path > /dev/null 2>&1; then
-        if _mole_is_user_trash_top_level_item "$policy_path"; then
-            :
-        elif should_protect_path "$policy_path"; then
-            _mole_record_uninstall_refusal "$path" protected
-            if [[ "${MO_DEBUG:-0}" == "1" ]]; then
-                log_warning "Path validation: protected path skipped: $policy_path"
-            fi
-            return 1
+    if _mole_is_user_trash_top_level_item "$policy_path"; then
+        :
+    elif should_protect_path "$policy_path"; then
+        _mole_record_uninstall_refusal "$path" protected
+        if [[ "${MO_DEBUG:-0}" == "1" ]]; then
+            log_warning "Path validation: protected path skipped: $policy_path"
         fi
+        return 1
     fi
 
     return 0
@@ -1470,6 +1523,43 @@ _mole_note_clean_cancel_source() {
 }
 
 # Safe wrapper around rm -rf with validation
+# This sink is a plain rm as the invoking user. An item another user owns
+# (root's leftovers from `sudo gem`, `sudo npm`, `sudo bundle`) fails there
+# unless this user can still unlink it: its folder is writable and not sticky,
+# and a folder item is itself writable. safe_remove asks before its dry-run
+# return and _safe_clean_impl before recording its preview, so a row the run
+# would refuse on every clean is never listed (Mole Mac
+# CacheScanner.userSinkRefusesOnOwnership). Never ask it for a sudo sink,
+# which removes root-owned items itself.
+# A link is unlinked in its folder whoever owns it, so it is never refused here.
+_mole_path_owned_by_current_user() {
+    [[ -O "$1" ]]
+}
+
+_mole_user_sink_refuses_on_ownership() {
+    local path="$1"
+    [[ ${EUID:-0} -ne 0 ]] || return 1
+    [[ -e "$path" && ! -L "$path" ]] || return 1
+    _mole_path_owned_by_current_user "$path" && return 1
+    local parent="${path%/*}"
+    [[ -n "$parent" ]] || parent=/
+    [[ -d "$parent" && -w "$parent" && ! -k "$parent" ]] || return 0
+    [[ ! -d "$path" || -w "$path" ]] || return 0
+    return 1
+}
+
+# The preview half of a user-level cleaner that records its own rows and then
+# removes through safe_remove: an item safe_remove would refuse on ownership is
+# not listed, so the preview matches the run. Sudo sinks keep calling
+# record_dry_run_cleanup_target directly, which still lists root-owned rows.
+mole_record_user_sink_dry_run_target() {
+    if _mole_user_sink_refuses_on_ownership "$1"; then
+        debug_log "Preview left out an item another user owns: $1"
+        return 1
+    fi
+    record_dry_run_cleanup_target "$@"
+}
+
 safe_remove() {
     local path="$1"
     local silent="${2:-false}"
@@ -1538,6 +1628,13 @@ safe_remove() {
     # Check if path exists
     if [[ ! -e "$path" ]]; then
         return 0
+    fi
+
+    # Before the dry-run return, so a preview never lists what the run refuses.
+    if _mole_user_sink_refuses_on_ownership "$path"; then
+        debug_log "Skipped removal of an item another user owns: $path"
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$path" "owned by another user"
+        return 1
     fi
 
     # Keep preview eligibility identical to real cleanup. This first check
@@ -2456,7 +2553,11 @@ mole_delete() {
     # path is gone afterwards. Use "unknown" (not 0) on failure so the log
     # never lies about a multi-GB delete by recording it as 0KB.
     local size_kb="unknown"
-    if [[ -e "$path" ]]; then
+    local skip_size_probe=false
+    if [[ "${MOLE_UNINSTALL_MODE:-0}" == "1" ]] && mole_sizing_would_ask_for_app_data "$path"; then
+        skip_size_probe=true
+    fi
+    if [[ -e "$path" && "$skip_size_probe" != "true" ]]; then
         local raw_size=""
         local du_rc=0
         if [[ "$needs_sudo" == "true" ]]; then
@@ -2815,6 +2916,19 @@ APPLESCRIPT
 
     debug_log "Finder moved application to Trash: $path"
     return 0
+}
+
+# Print the test-only path override held in the variable named by $1, or
+# the default $2. These seams choose a root that cleanup deletes from, some
+# through sudo, so like MOLE_TEST_TRASH_DIR they are read only under
+# MOLE_TEST_MODE / MOLE_TEST_NO_AUTH: an exported value in a real run cannot
+# redirect what Mole removes.
+mole_test_path_override() {
+    local name="$1" fallback="${2:-}" value=""
+    if [[ "${MOLE_TEST_MODE:-0}" == "1" || "${MOLE_TEST_NO_AUTH:-0}" == "1" ]]; then
+        value="${!name:-}"
+    fi
+    printf '%s\n' "${value:-$fallback}"
 }
 
 # Move a path to the macOS Trash. Test harnesses set MOLE_TEST_TRASH_DIR to
@@ -3443,12 +3557,16 @@ _mole_delete_log() {
 # Safe Find and Delete Operations
 # ============================================================================
 
-# Safe file discovery and deletion with depth and age limits
+# Safe file discovery and deletion with depth and age limits. With a label,
+# the completed matches go through safe_clean, so the preview and a real run
+# both show one row and count it in the total. Without one no row is shown,
+# the preview still counts the matches and a real run does not.
 safe_find_delete() {
     local base_dir="$1"
     local pattern="$2"
     local age_days="${3:-7}"
     local type_filter="${4:-f}"
+    local label="${5:-}"
 
     local pending_clean_cancel="${MOLE_CLEAN_CANCEL_STATUS:-0}"
     if [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] && mole_rc_timeout_or_signal "$pending_clean_cancel"; then
@@ -3469,6 +3587,13 @@ safe_find_delete() {
     # Validate type filter
     if [[ "$type_filter" != "f" && "$type_filter" != "d" ]]; then
         log_error "Invalid type filter: $type_filter, must be 'f' or 'd'"
+        return 1
+    fi
+
+    # Whole days only, without a leading zero, before `[[ -gt ]]` evaluates it
+    # as arithmetic.
+    if [[ ! "$age_days" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        log_error "Invalid age: $age_days, must be a non-negative integer of days"
         return 1
     fi
 
@@ -3495,6 +3620,17 @@ safe_find_delete() {
 
     # Iterate only a completed result set so a timeout cannot authorize
     # deletion of the partial prefix.
+    if [[ -n "$label" ]] && declare -f safe_clean > /dev/null 2>&1; then
+        local -a labeled_matches=()
+        while IFS= read -r -d '' match; do
+            labeled_matches+=("$match")
+        done < "$scan_file"
+        rm -f -- "$scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
+        [[ ${#labeled_matches[@]} -gt 0 ]] || return 0
+        local labeled_rc=0
+        safe_clean "${labeled_matches[@]}" "$label" || labeled_rc=$?
+        return "$labeled_rc"
+    fi
     # Per-caller whitelist gates were missed in past releases (see #710, #724,
     # #738, #744, #757); enforcing here makes the protection structural so
     # new clean_* functions get whitelist enforcement for free.
@@ -3517,7 +3653,7 @@ safe_find_delete() {
             [[ $match_size_rc -eq 0 ]] || match_size_kb=0
             [[ "$match_size_kb" =~ ^[0-9]+$ ]] || match_size_kb=0
             local preview_rc=0
-            record_dry_run_cleanup_target "$match" "$match_size_kb" 1 true || preview_rc=$?
+            mole_record_user_sink_dry_run_target "$match" "$match_size_kb" 1 true || preview_rc=$?
             if [[ $preview_rc -ge 128 ]]; then
                 delete_rc=$preview_rc
                 break
@@ -3591,6 +3727,10 @@ safe_sudo_find_delete() {
     # cleanup. It is reset for every invocation and updated only for confirmed
     # removals or accepted dry-run previews.
     MOLE_SAFE_SUDO_FIND_DELETE_COUNT=0
+    # The KB of those same matches, on the allocated-block basis get_path_size_kb
+    # uses for a file, so a caller that prints a row can add it to the run total.
+    # A real-run directory match (no caller passes d) adds its count only.
+    MOLE_SAFE_SUDO_FIND_DELETE_KB=0
 
     local pending_clean_cancel="${MOLE_CLEAN_CANCEL_STATUS:-0}"
     if [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] && mole_rc_timeout_or_signal "$pending_clean_cancel"; then
@@ -3601,8 +3741,18 @@ safe_sudo_find_delete() {
         log_error "Invalid type filter: $type_filter, must be 'f' or 'd'"
         return 1
     fi
-    if [[ ! "$age_days" =~ ^[0-9]+$ ]]; then
-        log_error "Invalid age: $age_days, must be a non-negative integer"
+    # Age is whole days, or whole minutes written as `<N>m` for a target whose
+    # files never live a day (#1994). Scan and the per-file recheck below use
+    # the same find test.
+    local age_test="-mtime"
+    local age_value="$age_days"
+    # No leading zero: `[[ 08 -gt 0 ]]` is an invalid octal number, which
+    # would drop the age test from the scan while the recheck kept it.
+    if [[ "$age_days" =~ ^(0|[1-9][0-9]*)m$ ]]; then
+        age_test="-mmin"
+        age_value="${BASH_REMATCH[1]}"
+    elif [[ ! "$age_days" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        log_error "Invalid age: $age_days, must be a non-negative integer of days or <N>m minutes"
         return 1
     fi
     if [[ ! "$max_depth" =~ ^[1-5]$ ]]; then
@@ -3727,7 +3877,7 @@ safe_sudo_find_delete() {
         return "$link_rc"
     fi
 
-    debug_log "Finding, sudo, in $base_dir: $pattern, age: ${age_days}d, type: $type_filter"
+    debug_log "Finding, sudo, in $base_dir: $pattern, age: $age_test +$age_value, type: $type_filter"
 
     local find_args=("-maxdepth" "$max_depth")
     local match_all_names=false
@@ -3752,8 +3902,8 @@ safe_sudo_find_delete() {
         fi
     fi
     find_args+=("-type" "$type_filter")
-    if [[ "$age_days" -gt 0 ]]; then
-        find_args+=("-mtime" "+$age_days")
+    if [[ "$age_value" -gt 0 ]]; then
+        find_args+=("$age_test" "+$age_value")
     fi
 
     # Materialize the completed scan before deleting anything. Process
@@ -3793,10 +3943,12 @@ safe_sudo_find_delete() {
     # and preview output stay unchanged.
     local -a batch_files=()
     local -a batch_identities=()
+    local -a batch_sizes_kb=()
     local max_batch_items=""
     max_batch_items=$(_mole_privileged_batch_max_items)
     [[ "$max_batch_items" =~ ^[1-9][0-9]*$ ]] || max_batch_items=4096
     local removed_count=0
+    local removed_kb=0
     local delete_rc=0
     local deadline_reached=false
     local batch_aborted=false
@@ -3835,9 +3987,21 @@ safe_sudo_find_delete() {
             # they have no unprivileged identity to fall back to.
             if [[ ${EUID:-0} -ne 0 ]]; then
                 local mutable_rc=0
+                local mutable_blocks=""
+                if [[ "$type_filter" == "f" ]]; then
+                    local mutable_size_rc=0
+                    mutable_blocks=$("$STAT_BSD" -f%b "$match" 2> /dev/null) || mutable_size_rc=$?
+                    if [[ $mutable_size_rc -ge 128 ]]; then
+                        delete_rc=$mutable_size_rc
+                        break
+                    fi
+                fi
                 safe_remove "$match" true "" "$deadline_seconds" || mutable_rc=$?
                 if [[ $mutable_rc -eq 0 ]]; then
                     removed_count=$((removed_count + 1))
+                    if [[ "$mutable_blocks" =~ ^[0-9]+$ ]]; then
+                        removed_kb=$((removed_kb + (mutable_blocks + 1) / 2))
+                    fi
                 elif mole_rc_timeout_or_signal "$mutable_rc"; then
                     delete_rc=$mutable_rc
                     break
@@ -3879,6 +4043,7 @@ safe_sudo_find_delete() {
             fi
             if [[ $preview_rc -eq 0 ]]; then
                 removed_count=$((removed_count + 1))
+                removed_kb=$((removed_kb + match_size_kb))
             fi
             continue
         fi
@@ -3887,12 +4052,17 @@ safe_sudo_find_delete() {
         if [[ "$type_filter" == "f" && "${MOLE_DRY_RUN:-0}" != "1" && ! -L "$match" ]]; then
             local identity_timeout=""
             local match_identity=""
+            local match_blocks=""
             local identity_rc=0
             identity_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
                 "$deadline_seconds") || identity_rc=$?
             if [[ $identity_rc -eq 0 ]]; then
+                # The same stat also reads the allocated blocks the batch
+                # reports as removed once the worker confirms this file.
                 match_identity=$(_mole_bounded_sudo "$identity_timeout" \
-                    -n "$STAT_BSD" -f%d:%i:%m "$match" < /dev/null 2> /dev/null) || identity_rc=$?
+                    -n "$STAT_BSD" -f'%d:%i:%m %b' "$match" < /dev/null 2> /dev/null) || identity_rc=$?
+                match_blocks="${match_identity##* }"
+                match_identity="${match_identity% *}"
             fi
             if mole_rc_timeout_or_signal "$identity_rc"; then
                 delete_rc=$identity_rc
@@ -3905,8 +4075,10 @@ safe_sudo_find_delete() {
                     batch_aborted=true
                     break
                 fi
+                [[ "$match_blocks" =~ ^[0-9]+$ ]] || match_blocks=0
                 batch_files+=("$match")
                 batch_identities+=("$match_identity")
+                batch_sizes_kb+=("$(((match_blocks + 1) / 2))")
             elif [[ $delete_rc -eq 0 ]]; then
                 delete_rc=${identity_rc:-1}
                 [[ $delete_rc -ne 0 ]] || delete_rc=1
@@ -3956,8 +4128,9 @@ safe_sudo_find_delete() {
                 _mole_bounded_sudo "$batch_timeout" \
                     -n xargs -0 /bin/sh -c '
                         stat_tool=$1
-                        age_days=$2
-                        shift 2
+                        age_test=$2
+                        age_value=$3
+                        shift 3
                         for record do
                             dev=${record%%:*}
                             rest=${record#*:}
@@ -3966,8 +4139,8 @@ safe_sudo_find_delete() {
                             mtime=${rest%%:*}
                             path=${rest#*:}
                             expected=$dev:$ino:$mtime
-                            if [ "$age_days" -gt 0 ]; then
-                                actual=$(/usr/bin/find "$path" -maxdepth 0 -type f -mtime "+$age_days" \
+                            if [ "$age_value" -gt 0 ]; then
+                                actual=$(/usr/bin/find "$path" -maxdepth 0 -type f "$age_test" "+$age_value" \
                                     -exec "$stat_tool" -f%d:%i:%m {} \; 2>/dev/null) || continue
                             else
                                 actual=$($stat_tool -f%d:%i:%m "$path" 2>/dev/null) || continue
@@ -3976,7 +4149,7 @@ safe_sudo_find_delete() {
                             /bin/rm -f -- "$path" || exit 1
                             printf "%s\0" "$path"
                         done
-                    ' sh "$STAT_BSD" "$age_days" > "$batch_result_file" 2> /dev/null || batch_rc=$?
+                    ' sh "$STAT_BSD" "$age_test" "$age_value" > "$batch_result_file" 2> /dev/null || batch_rc=$?
 
             local batch_ts=""
             local batch_command=""
@@ -3985,10 +4158,21 @@ safe_sudo_find_delete() {
                 operation_log_command batch_command "${MOLE_CURRENT_COMMAND:-clean}"
             fi
             local batch_ack_count=0
+            local batch_ack_index=0
             local -a removed_lines=()
             local batch_file=""
             while IFS= read -r -d '' batch_file; do
                 batch_ack_count=$((batch_ack_count + 1))
+                # The worker confirms files in batch order and skips the ones
+                # whose identity changed, so walk forward to this one's size.
+                while [[ $batch_ack_index -lt ${#batch_files[@]} &&
+                    "${batch_files[$batch_ack_index]}" != "$batch_file" ]]; do
+                    batch_ack_index=$((batch_ack_index + 1))
+                done
+                if [[ $batch_ack_index -lt ${#batch_files[@]} ]]; then
+                    removed_kb=$((removed_kb + batch_sizes_kb[batch_ack_index]))
+                    batch_ack_index=$((batch_ack_index + 1))
+                fi
                 if [[ -n "$batch_ts" ]]; then
                     removed_lines+=("[$batch_ts] [$batch_command] REMOVED $batch_file (batch)")
                 fi
@@ -4012,6 +4196,7 @@ safe_sudo_find_delete() {
     fi
 
     MOLE_SAFE_SUDO_FIND_DELETE_COUNT=$removed_count
+    MOLE_SAFE_SUDO_FIND_DELETE_KB=$removed_kb
 
     [[ $delete_rc -lt 128 ]] || _mole_record_clean_cancellation "$delete_rc"
     if [[ $restore_errexit -eq 1 ]]; then
@@ -4170,6 +4355,21 @@ mole_item_size_continues() {
 }
 
 # Calculate total size for multiple paths
+# macOS asks "wants to access data from other apps" when a process without Full
+# Disk Access reads into another app's container, and the read blocks until the
+# prompt is answered. A size is not worth that, so those rows go unmeasured.
+# An unknown grant counts as no grant: the prompt would still block.
+mole_sizing_would_ask_for_app_data() {
+    case "$1" in
+        "$HOME/Library/Containers/"?* | "$HOME/Library/Group Containers/"?*) ;;
+        *) return 1 ;;
+    esac
+    if has_full_disk_access; then
+        return 1
+    fi
+    return 0
+}
+
 calculate_total_size() {
     local files="$1"
     local total_kb=0 file
@@ -4185,6 +4385,7 @@ calculate_total_size() {
     done <<< "$filtered"
 
     for file in "${unique_paths[@]+"${unique_paths[@]}"}"; do
+        mole_sizing_would_ask_for_app_data "$file" && continue
         local size_kb=0
         local size_rc=0
         size_kb=$(get_path_size_kb "$file") || size_rc=$?

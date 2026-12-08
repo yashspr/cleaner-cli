@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func setPristineRefresh(t *testing.T, on bool) {
@@ -20,27 +21,51 @@ func setPristineRefresh(t *testing.T, on bool) {
 	t.Cleanup(func() { *pristineRefresh = previous })
 }
 
-func TestPristineDuTimeoutIsLongerOnlyForUserLibrary(t *testing.T) {
+func TestPristineOverviewRowTimeoutIsLongerOnlyForUserLibrary(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	if got := pristineDuTimeout(context.Background()); got != duTimeout {
-		t.Fatalf("plain context: got %v, want upstream %v", got, duTimeout)
-	}
-	library := pristineOverviewContext(context.Background(), filepath.Join(home, "Library"))
-	if got := pristineDuTimeout(library); got != pristineLibraryDuTimeout {
+	if got := pristineOverviewRowTimeout(filepath.Join(home, "Library")); got != pristineLibraryDuTimeout {
 		t.Fatalf("User Library: got %v, want %v", got, pristineLibraryDuTimeout)
 	}
-	// The bound survives the timeout contexts upstream wraps around it.
-	wrapped, cancel := context.WithTimeout(library, duTimeout)
-	defer cancel()
-	if got := pristineDuTimeout(wrapped); got != pristineLibraryDuTimeout {
-		t.Fatalf("wrapped User Library context: got %v, want %v", got, pristineLibraryDuTimeout)
+	if got := pristineOverviewRowTimeout(filepath.Join(home, "Library") + "/"); got != pristineLibraryDuTimeout {
+		t.Fatalf("User Library with a trailing slash: got %v, want %v", got, pristineLibraryDuTimeout)
 	}
 	for _, path := range []string{home, filepath.Join(home, "Library", "Caches"), "/Library", "/Applications"} {
-		if got := pristineDuTimeout(pristineOverviewContext(context.Background(), path)); got != duTimeout {
+		if got := pristineOverviewRowTimeout(path); got != duTimeout {
 			t.Fatalf("%s: got %v, want upstream %v", path, got, duTimeout)
 		}
+	}
+	// The du inside a row must be allowed at least as long as the row, or
+	// the longer row deadline does nothing.
+	if overviewDuTimeout < pristineLibraryDuTimeout {
+		t.Fatalf("overviewDuTimeout %v is shorter than the Library row's %v", overviewDuTimeout, pristineLibraryDuTimeout)
+	}
+}
+
+// End to end through the --json overview: a User Library whose du outlasts
+// upstream's row limit still gets its size, and any other row doesn't.
+func TestPristineJSONOverviewGivesUserLibraryItsLongerBound(t *testing.T) {
+	library := useSlowDu(t, 100*time.Millisecond, 10*time.Second)
+	resetOverviewSnapshotForTest()
+	t.Cleanup(resetOverviewSnapshotForTest)
+
+	result := performOverviewScanForJSONWithEntries("/", nil, []dirEntry{{
+		Name: "Library", Path: library, IsDir: true, Size: -1,
+	}})
+	if result.TotalSize != slowDuKB*1024 {
+		t.Fatalf("User Library row: total = %d; want %d", result.TotalSize, slowDuKB*1024)
+	}
+
+	other := filepath.Join(filepath.Dir(library), "Other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	result = performOverviewScanForJSONWithEntries("/", nil, []dirEntry{{
+		Name: "Other", Path: other, IsDir: true, Size: -1,
+	}})
+	if result.TotalSize != 0 {
+		t.Fatalf("other row: total = %d; want no size past upstream's limit", result.TotalSize)
 	}
 }
 
@@ -115,20 +140,24 @@ func TestPristineRefreshRescansDirectoryInsteadOfReusingFolderCache(t *testing.T
 	}
 }
 
-// Merge guard: every du bound in scanner.go goes through pristineDuTimeout, or
-// the User Library row silently returns to 30 s. If an upstream merge adds a
-// new one, route it (a "// pristine-fork" hook line) or decide it stays short.
-func TestPristineDuBoundsInScannerAreHooked(t *testing.T) {
-	source, err := os.ReadFile("scanner.go")
+// Merge guard: the --json overview row deadline goes through
+// pristineOverviewRowTimeout, or the User Library row silently returns to
+// upstream's 30 s. If an upstream merge moves the row deadline, route the new
+// one (a "// pristine-fork" hook line).
+func TestPristineOverviewRowDeadlineIsHooked(t *testing.T) {
+	source, err := os.ReadFile("json.go")
 	if err != nil {
-		t.Fatalf("read scanner.go: %v", err)
+		t.Fatalf("read json.go: %v", err)
 	}
 	text := string(source)
-	if n := strings.Count(text, "WithTimeout(ctx, duTimeout)"); n != 0 {
-		t.Fatalf("scanner.go has %d du bound(s) not routed through pristineDuTimeout", n)
+	if n := strings.Count(text, "WithTimeout(context.Background(), duTimeout)"); n != 0 {
+		t.Fatalf("json.go has %d row deadline(s) not routed through pristineOverviewRowTimeout", n)
 	}
-	if n := strings.Count(text, "pristineDuTimeout(ctx)"); n != 2 {
-		t.Fatalf("expected the 2 hooked du bounds in scanner.go, found %d", n)
+	if n := strings.Count(text, "pristineOverviewRowTimeout(item.Path)"); n != 1 {
+		t.Fatalf("expected the 1 hooked row deadline in json.go, found %d", n)
+	}
+	if n := strings.Count(text, "pristineMeasureOverviewSize(ctx, item.Path)"); n != 1 {
+		t.Fatalf("expected the overview row to be measured through pristineMeasureOverviewSize with its deadline, found %d", n)
 	}
 }
 

@@ -72,6 +72,7 @@ func collectDisksWithCorrections(useCorrections bool) ([]DiskStatus, error) {
 
 	var (
 		disks      []DiskStatus
+		probes     []*diskPlistProbe
 		seenDevice = make(map[string]bool)
 	)
 	for _, part := range partitions {
@@ -123,11 +124,12 @@ func collectDisksWithCorrections(useCorrections bool) ([]DiskStatus, error) {
 			SmartStatus: smartStatusUnknown,
 			Purgeable:   purgeable,
 		})
+		probes = append(probes, plistProbe)
 		seenDevice[baseDevice] = true
 	}
 
 	if useCorrections {
-		annotateDiskMetadata(disks)
+		annotateDiskMetadataWithProbes(disks, probes)
 	}
 
 	sort.Slice(disks, func(i, j int) bool {
@@ -202,6 +204,15 @@ var (
 )
 
 func annotateDiskMetadata(disks []DiskStatus) {
+	annotateDiskMetadataWithProbes(disks, nil)
+}
+
+// annotateDiskMetadataWithProbes fills External and SmartStatus. probes, when
+// given, is parallel to disks and holds the `diskutil info -plist` read the
+// collection pass already made for that volume; its Internal and SMARTStatus
+// keys answer without a second diskutil call. A volume whose plist lacks
+// either key keeps the text `diskutil info <disk>` read and its fallbacks.
+func annotateDiskMetadataWithProbes(disks []DiskStatus, probes []*diskPlistProbe) {
 	if len(disks) == 0 || runtime.GOOS != "darwin" || !commandExists("diskutil") {
 		return
 	}
@@ -225,7 +236,15 @@ func annotateDiskMetadata(disks []DiskStatus) {
 			continue
 		}
 
-		metadata, err := readDiskMetadata(base)
+		var probe *diskPlistProbe
+		if i < len(probes) {
+			probe = probes[i]
+		}
+		metadata, ok := diskMetadataFromPlistProbe(probe)
+		var err error
+		if !ok {
+			metadata, err = readDiskMetadata(base)
+		}
 		if err != nil {
 			metadata.External = strings.HasPrefix(disks[i].Mount, "/Volumes/")
 		}
@@ -277,17 +296,7 @@ func parseDiskMetadata(out string) (diskMetadata, error) {
 			locationValue = strings.Contains(trim, "External")
 		}
 		if smartValue, ok := strings.CutPrefix(trim, "SMART Status:"); ok {
-			value := strings.ToLower(strings.TrimSpace(smartValue))
-			switch value {
-			case "verified":
-				metadata.SmartStatus = smartStatusVerified
-			case "failing", "failed":
-				metadata.SmartStatus = smartStatusFailing
-			case "not supported", "unsupported":
-				metadata.SmartStatus = smartStatusUnsupported
-			default:
-				metadata.SmartStatus = smartStatusUnknown
-			}
+			metadata.SmartStatus = normalizeSmartStatus(smartValue)
 		}
 	}
 	if !externalFound && locationFound {
@@ -298,6 +307,41 @@ func parseDiskMetadata(out string) (diskMetadata, error) {
 		return metadata, errors.New("diskutil info missing Internal field")
 	}
 	return metadata, nil
+}
+
+func normalizeSmartStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "verified":
+		return smartStatusVerified
+	case "failing", "failed":
+		return smartStatusFailing
+	case "not supported", "unsupported":
+		return smartStatusUnsupported
+	default:
+		return smartStatusUnknown
+	}
+}
+
+// diskMetadataFromPlistProbe reads External and SmartStatus from the plist
+// probe. ok is false when there is no probe, it failed, or either key is
+// absent (some external disks and disk images omit SMARTStatus).
+func diskMetadataFromPlistProbe(probe *diskPlistProbe) (diskMetadata, bool) {
+	if probe == nil {
+		return diskMetadata{}, false
+	}
+	out, err := probe.output()
+	if err != nil {
+		return diskMetadata{}, false
+	}
+	internal, ok := extractPlistBool(out, "Internal")
+	if !ok {
+		return diskMetadata{}, false
+	}
+	smart, ok := extractPlistString(out, "SMARTStatus")
+	if !ok {
+		return diskMetadata{}, false
+	}
+	return diskMetadata{External: !internal, SmartStatus: normalizeSmartStatus(smart)}, true
 }
 
 // diskPlistProbe memoizes one bounded `diskutil info -plist <mount>` read for
@@ -344,13 +388,10 @@ func (p *diskPlistProbe) containerFreeBytes() (uint64, error) {
 	return extractPlistUint(out, "APFSContainerFree")
 }
 
-// correctDiskTotalBytes uses diskutil's plist output when macOS reports a
-// meaningfully different disk size than gopsutil. This fixes external APFS
-// volumes that can show doubled capacities through statfs/gopsutil.
-func correctDiskTotalBytes(mountpoint string, rawTotal uint64) uint64 {
-	return correctDiskTotalBytesWithProbe(rawTotal, newDiskPlistProbe(mountpoint))
-}
-
+// correctDiskTotalBytesWithProbe uses diskutil's plist output when macOS
+// reports a meaningfully different disk size than gopsutil. This fixes
+// external APFS volumes that can show doubled capacities through
+// statfs/gopsutil.
 func correctDiskTotalBytesWithProbe(rawTotal uint64, probe *diskPlistProbe) uint64 {
 	if rawTotal == 0 || !commandExists("diskutil") {
 		return rawTotal
@@ -368,17 +409,13 @@ func correctDiskTotalBytesWithProbe(rawTotal uint64, probe *diskPlistProbe) uint
 	return rawTotal
 }
 
-// correctAPFSDiskUsage returns Finder-accurate used bytes, percent, and the
+// correctAPFSDiskUsageWithProbe returns Finder-accurate used bytes, percent, and the
 // purgeable bytes Finder counts as free, for an APFS volume. It accounts for
 // purgeable caches and APFS local snapshots that statfs incorrectly counts as
 // "used". Uses a three-tier fallback:
 //  1. Finder via osascript (startup disk only), exact match with macOS Finder
 //  2. diskutil APFSContainerFree, corrects APFS snapshot space
 //  3. Raw gopsutil values, original statfs-based calculation
-func correctAPFSDiskUsage(mountpoint string, total, rawUsed, rawFree uint64) (used uint64, usedPercent float64, purgeable uint64) {
-	return correctAPFSDiskUsageWithProbe(mountpoint, total, rawUsed, rawFree, newDiskPlistProbe(mountpoint))
-}
-
 func correctAPFSDiskUsageWithProbe(mountpoint string, total, rawUsed, rawFree uint64, probe *diskPlistProbe) (used uint64, usedPercent float64, purgeable uint64) {
 	// Tier 1: Finder via osascript (startup disk at "/" only).
 	if mountpoint == "/" && commandExists("osascript") {
@@ -502,6 +539,39 @@ func extractPlistUint(plist string, keys ...string) (uint64, error) {
 	return 0, fmt.Errorf("%s not found", strings.Join(keys, "/"))
 }
 
+// extractPlistBool reads the <true/> or <false/> that follows <key>key</key>.
+func extractPlistBool(plist, key string) (bool, bool) {
+	_, rest, found := strings.Cut(plist, "<key>"+key+"</key>")
+	if !found {
+		return false, false
+	}
+	rest = strings.TrimSpace(rest)
+	switch {
+	case strings.HasPrefix(rest, "<true/>"):
+		return true, true
+	case strings.HasPrefix(rest, "<false/>"):
+		return false, true
+	}
+	return false, false
+}
+
+// extractPlistString reads the <string> value that follows <key>key</key>.
+func extractPlistString(plist, key string) (string, bool) {
+	_, rest, found := strings.Cut(plist, "<key>"+key+"</key>")
+	if !found {
+		return "", false
+	}
+	rest, found = strings.CutPrefix(strings.TrimSpace(rest), "<string>")
+	if !found {
+		return "", false
+	}
+	value, _, found := strings.Cut(rest, "</string>")
+	if !found {
+		return "", false
+	}
+	return value, true
+}
+
 func uint64AbsDiff(a, b uint64) uint64 {
 	if a > b {
 		return a - b
@@ -556,7 +626,8 @@ func counterDelta(current, previous uint64) uint64 {
 }
 
 // collectTrashSize returns the total size in bytes of ~/.Trash and whether
-// the result is approximate (true when the 2s timeout was reached).
+// the result is approximate (true when the 2s timeout was reached or any entry
+// could not be read).
 func collectTrashSize() (uint64, bool) {
 	trashSizeCacheMu.Lock()
 	if !trashSizeCachedAt.IsZero() && time.Since(trashSizeCachedAt) < trashSizeCacheTTL {
@@ -581,17 +652,23 @@ func collectTrashSize() (uint64, bool) {
 func scanTrashSize() (uint64, bool) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return 0, false
+		return 0, true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var total uint64
+	var incomplete bool
 	trashPath := filepath.Join(home, ".Trash")
-	_ = filepath.WalkDir(trashPath, func(_ string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir(trashPath, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return fs.SkipAll
 		}
 		if err != nil {
+			// An absent Trash is empty. Other errors leave some of the
+			// requested tree unmeasured.
+			if path != trashPath || d != nil || !errors.Is(err, fs.ErrNotExist) {
+				incomplete = true
+			}
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -600,9 +677,11 @@ func scanTrashSize() (uint64, bool) {
 		if !d.IsDir() {
 			if info, err := d.Info(); err == nil {
 				total += uint64(info.Size())
+			} else {
+				incomplete = true
 			}
 		}
 		return nil
 	})
-	return total, ctx.Err() != nil
+	return total, incomplete || ctx.Err() != nil
 }

@@ -600,7 +600,9 @@ EOF
     )"
 
     [[ "$result" == *"~/preview-size-file"* ]] || return 1
-    [[ "$result" == *"${expected_size_kb}KB"* ]]
+    # The size joins the path with a middot, never a spaced comma.
+    [[ "$result" == *"· ${expected_size_kb}KB"* ]] || return 1
+    [[ "$result" != *" , "* ]]
 }
 
 @test "format_uninstall_preview_path propagates timed out and interrupted size probes" {
@@ -730,6 +732,88 @@ EOF
     }
 }
 
+# Homebrew zap stanzas name folders in the user's own folders: Audacity's
+# rmdirs ~/Documents/Audacity4 and every Ableton Live cask trashes ~/Music/Ableton
+# (136 casks in the 2026-11 catalog, none under Downloads yet). Mole never reads
+# zap stanzas and always runs `brew uninstall --cask` without --zap, so neither
+# Mole's list nor Homebrew may reach those folders, even with every data row
+# selected and folders named after the app sitting in all six user roots.
+@test "batch uninstall of a cask whose zap names user folders never lists or removes them" {
+    local fixture_home
+    fixture_home=$(mktemp -d "$HOME/zap-user-folders.XXXXXX")
+    mkdir -p "$fixture_home/Applications/Audacity.app" \
+        "$fixture_home/Library/Application Support/audacity" \
+        "$fixture_home/Library/Caches/Audacity" \
+        "$fixture_home/Documents/Audacity4" "$fixture_home/Music/Ableton"
+    touch "$fixture_home/Documents/Audacity4/project.aup3" "$fixture_home/Music/Ableton/set.als"
+    local root
+    for root in Documents Desktop Downloads Pictures Movies Music; do
+        mkdir -p "$fixture_home/$root/Audacity" "$fixture_home/$root/org.audacityteam.audacity4"
+        touch "$fixture_home/$root/Audacity/keep" "$fixture_home/$root/org.audacityteam.audacity4/keep"
+    done
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+source "$PROJECT_ROOT/tests/helpers/uninstall.bash"
+mole_test_isolate_uninstall_inventory
+export MOLE_DELETE_MODE=trash
+export MOLE_TEST_TRASH_DIR="$HOME/test-trash" MOLE_TEST_NO_AUTH=1
+request_sudo_access() { return 0; }
+ensure_sudo_session() { return 0; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+enter_alt_screen() { :; }
+leave_alt_screen() { :; }
+hide_cursor() { :; }
+show_cursor() { :; }
+remove_apps_from_dock() { :; }
+force_kill_app() { return 0; }
+pgrep() { return 1; }
+pkill() { return 0; }
+sudo() { return 0; }
+run_with_timeout() { shift; "$@"; }
+get_brew_cask_name() { echo "audacity"; return 0; }
+is_brew_cask_installed() { return 1; }
+brew() {
+    echo "brew call: $*" >> "$HOME/brew_calls.log"
+    rm -rf "$HOME/Applications/Audacity.app"
+    return 0
+}
+
+selected_apps=("0|$HOME/Applications/Audacity.app|Audacity|org.audacityteam.audacity4|0|Never")
+files_cleaned=0
+total_items=0
+total_size_cleaned=0
+mole_test_select_all_uninstall_data
+printf 'd\n' | MOLE_TEST_MODE=1 batch_uninstall_applications
+
+grep -qE -- "^brew call: uninstall --cask .*audacity$" "$HOME/brew_calls.log" || { echo "brew not used"; exit 1; }
+! grep -q -- "--zap" "$HOME/brew_calls.log" || { echo "zap ran"; exit 1; }
+[[ ! -d "$HOME/Library/Application Support/audacity" ]] || { echo "selected data kept"; exit 1; }
+[[ ! -d "$HOME/Library/Caches/Audacity" ]] || { echo "cache kept"; exit 1; }
+[[ -f "$HOME/Documents/Audacity4/project.aup3" ]] || { echo "zap rmdir target removed"; exit 1; }
+[[ -f "$HOME/Music/Ableton/set.als" ]] || { echo "zap trash target removed"; exit 1; }
+for root in Documents Desktop Downloads Pictures Movies Music; do
+    [[ -f "$HOME/$root/Audacity/keep" ]] || { echo "$root name folder removed"; exit 1; }
+    [[ -f "$HOME/$root/org.audacityteam.audacity4/keep" ]] || { echo "$root bundle folder removed"; exit 1; }
+done
+EOF
+
+    [ "$status" -eq 0 ] || {
+        printf 'exit status: %s\n%s\n' "$status" "$output"
+        return 1
+    }
+    local root
+    for root in Documents Desktop Downloads Pictures Movies Music; do
+        [[ "$output" != *"$fixture_home/$root/"* && "$output" != *"~/$root/"* ]] || {
+            printf 'listed a %s path\n%s\n' "$root" "$output"
+            return 1
+        }
+    done
+}
+
 # --with-data (#1746) only changes the starting selection of the data review.
 run_with_data_batch() {
     local mode="$1"
@@ -790,13 +874,80 @@ fi
 EOF
 }
 
+# Alfred 4.app writes to Application Support/Alfred, its CFBundleName (#2027).
+run_numbered_app_batch() {
+    local survivor="$1"
+    local fixture_home
+    fixture_home=$(mktemp -d "$HOME/numbered-fixture.XXXXXX")
+    local plist='<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>Alfred</string></dict></plist>'
+    mkdir -p "$fixture_home/Applications/Alfred 4.app/Contents" \
+        "$fixture_home/Library/Application Support/Alfred"
+    # shellcheck disable=SC2059 # The fixture plist is the format string.
+    printf "$plist" com.runningwithcrayons.Alfred > "$fixture_home/Applications/Alfred 4.app/Contents/Info.plist"
+    touch "$fixture_home/Library/Application Support/Alfred/prefs.plist"
+    if [[ "$survivor" == yes ]]; then
+        # Another root and another bundle id, so only the batch family check sees it.
+        mkdir -p "$fixture_home/OtherApps/Alfred 5.app/Contents"
+        # shellcheck disable=SC2059 # The fixture plist is the format string.
+        printf "$plist" com.runningwithcrayons.Alfred5 > "$fixture_home/OtherApps/Alfred 5.app/Contents/Info.plist"
+    fi
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+source "$PROJECT_ROOT/tests/helpers/uninstall.bash"
+mole_test_isolate_uninstall_inventory
+_MOLE_UNINSTALL_LIVE_APP_ROOTS+=("$HOME/OtherApps")
+brew() { :; }
+export MOLE_DELETE_MODE=trash
+export MOLE_TEST_TRASH_DIR="$HOME/test-trash" MOLE_TEST_NO_AUTH=1
+request_sudo_access() { return 0; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+enter_alt_screen() { :; }
+leave_alt_screen() { :; }
+hide_cursor() { :; }
+show_cursor() { :; }
+remove_apps_from_dock() { :; }
+drain_pending_input() { :; }
+pgrep() { return 1; }
+pkill() { return 0; }
+sudo() { return 0; }
+
+selected_apps=("0|$HOME/Applications/Alfred 4.app|Alfred 4|com.runningwithcrayons.Alfred|0|Never")
+files_cleaned=0
+total_items=0
+total_size_cleaned=0
+MOLE_UNINSTALL_WITH_DATA=1
+printf '\n' | MOLE_TEST_MODE=1 batch_uninstall_applications
+[[ ! -d "$HOME/Applications/Alfred 4.app" ]] || { echo "app kept"; exit 1; }
+if [[ -e "$HOME/Library/Application Support/Alfred" ]]; then echo "ALFRED_DATA=kept"; else echo "ALFRED_DATA=removed"; fi
+EOF
+}
+
+@test "uninstall of a numbered app offers its CFBundleName data folder (#2027)" {
+    run_numbered_app_batch no
+    [ "$status" -eq 0 ] || { printf 'exit status: %s\n%s\n' "$status" "$output"; return 1; }
+    [[ "$output" == *"ALFRED_DATA=removed"* ]] || { printf '%s\n' "$output"; return 1; }
+}
+
+@test "uninstall of a numbered app keeps the data folder a differently identified build still uses (#2027)" {
+    run_numbered_app_batch yes
+    [ "$status" -eq 0 ] || { printf 'exit status: %s\n%s\n' "$status" "$output"; return 1; }
+    [[ "$output" == *"ALFRED_DATA=kept"* ]] || { printf '%s\n' "$output"; return 1; }
+}
+
 @test "uninstall --with-data preselects personal data and Enter removes it" {
     run_with_data_batch enter
     [ "$status" -eq 0 ] || {
         printf 'exit status: %s\n%s\n' "$status" "$output"
         return 1
     }
-    [[ "$output" == *"Personal data to remove:"* ]] || { printf '%s\n' "$output"; return 1; }
+    local plain
+    plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
+    [[ "$plain" == *"Personal data to remove, press D to choose:"* ]] || { printf '%s\n' "$output"; return 1; }
     [[ "$output" == *", including personal data"* ]] || { printf '%s\n' "$output"; return 1; }
     # The App Group container is never preselected; it stays in the kept list.
     [[ "$output" == *"Personal data kept:"*"Group Containers/group.com.example.demo"* ]] || {
@@ -812,11 +963,13 @@ EOF
         return 1
     }
     # The first preview offered the data; the confirmed one no longer does.
-    local confirmed="${output##*Files to be removed:}"
-    [[ "$output" == *"Personal data to remove:"* ]] || { printf '%s\n' "$output"; return 1; }
-    [[ "$confirmed" != *"Personal data to remove:"* ]] || { printf '%s\n' "$output"; return 1; }
+    local plain
+    plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
+    local confirmed="${plain##*Files to be removed:}"
+    [[ "$plain" == *"Personal data to remove, press D to choose:"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$confirmed" != *"Personal data to remove"* ]] || { printf '%s\n' "$output"; return 1; }
     [[ "$confirmed" != *"including personal data"* ]] || { printf '%s\n' "$output"; return 1; }
-    [[ "$confirmed" == *"Personal data kept:"*"Application Support/Demo"* ]] || {
+    [[ "$confirmed" == *"Personal data kept, press D to choose:"*"Application Support/Demo"* ]] || {
         printf '%s\n' "$output"
         return 1
     }
@@ -2552,6 +2705,7 @@ expect com.avg.hub AVG
 expect com.example.app AVG "AVG AntiVirus"
 expect com.malwarebytes.mbam.frontend.application Malwarebytes
 expect com.bitdefender.antivirusformac Bitdefender
+expect com.bitdefender.vpn Bitdefender
 expect com.intego.virusbarrier.app Intego
 expect com.kaspersky.kav.gui Kaspersky
 expect com.symantec.nfm Norton
@@ -2561,6 +2715,7 @@ expect com.adobe.gcclient "Adobe Genuine Service"
 expect com.kaspersky.passwordmanager ""
 expect com.intego.washingmachine ""
 expect com.bitdefender.virusscanner ""
+expect com.bitdefender.iosvpn ""
 expect com.adobe.Photoshop ""
 echo DONE
 EOF
@@ -3874,6 +4029,146 @@ EOF
     [ "$output" = "妙言" ] || { echo "$output"; return 1; }
 }
 
+# WhatsApp ships its display name and every localized one as U+200E followed
+# by "WhatsApp" (U+200F before the Arabic one). A terminal draws the mark as a
+# blank cell, so the list showed " WhatsApp" with its row out of line. The name
+# stays byte-identical where it is stored and matched; only rendering drops it.
+@test "uninstall_resolve_display_name keeps the bundle's bytes, marks included" {
+    local lrm=$'\xe2\x80\x8e' app_path="$HOME/Applications/WhatsApp.app"
+    _write_display_name_fixture "$app_path" "en" "${lrm}WhatsApp" "en=${lrm}WhatsApp"
+
+    _run_display_name_case "en-CN" "$app_path" "WhatsApp.app"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$output" = "${lrm}WhatsApp" ] || { printf '%s' "$output" | xxd; return 1; }
+}
+
+@test "uninstall rows render without the invisible marks WhatsApp puts before its name" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TERM="xterm-256color" /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/ui/app_selector.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+lrm=$'\xe2\x80\x8e' rlm=$'\xe2\x80\x8f' zwj=$'\xe2\x80\x8d' zwnj=$'\xe2\x80\x8c'
+drain_pending_input() { :; }
+tput() { echo 100; }
+rows() {
+    apps_data=("1700000000|/Applications/WhatsApp.app|$1|net.whatsapp.WhatsApp|240.9MB|2d ago|246681"
+        "1700000001|/Applications/SingleFile.app|SingleFile|com.example.sf|6.0MB|2d ago|6144")
+    selected_apps=()
+    paginated_multi_select() { shift; printf '%s\n' "$@"; MOLE_SELECTION_RESULT=""; return 1; }
+    select_apps_for_uninstall || true
+}
+# The marked name is the longest and past the 38-column minimum at this width,
+# so the column width is measured from it too.
+long="WhatsApp Desktop Messenger For Business Teams"
+marked=$(rows "${lrm}${long}")
+plain=$(rows "$long")
+[[ "$marked" == "$plain" ]] || { printf 'marked:\n%s\nplain:\n%s\n' "$marked" "$plain"; exit 1; }
+[[ "$(_uninstall_display_text "${rlm}واتساب")" == "واتساب" ]] || { echo "batch text kept the mark"; exit 1; }
+mole_strip_invisible_marks kept "${lrm}${rlm}"
+[[ "$kept" == "${lrm}${rlm}" ]] || { echo "a marks-only name rendered empty"; exit 1; }
+mole_strip_invisible_marks kept "a${zwj}b${zwnj}c"
+[[ "$kept" == "a${zwj}b${zwnj}c" ]] || { echo "ZWJ or ZWNJ dropped"; exit 1; }
+printf 'rows-clean\n'
+INNER
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *rows-clean* ]] || { echo "$output"; return 1; }
+}
+
+@test "the by-name list and the Selected table render without invisible marks" {
+    run env NO_COLOR=1 HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TERM="xterm-256color" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+log_operation_session_start() { :; }
+show_uninstall_help() { :; }
+hide_cursor() { :; }
+show_cursor() { :; }
+clear_screen() { :; }
+start_uninstall_interactive_screen() { :; }
+stop_uninstall_interactive_screen() { :; }
+uninstall_abort() { printf 'ABORT:%s\n' "$*"; }
+uninstall_app_inventory_fingerprint() { printf 'inventory\n'; }
+drain_pending_input() { :; }
+tput() { echo 100; }
+row="1700000000|/Applications/WhatsApp.app|"$'\xe2\x80\x8e'"WhatsApp|net.whatsapp.WhatsApp|240.9MB|2d ago|246681"
+scan_applications() { : > "$HOME/apps.list"; printf '%s\n' "$HOME/apps.list"; }
+load_applications() { apps_data=("$row"); return 0; }
+match_apps_by_name() { selected_apps=("$row"); }
+select_apps_for_uninstall() { selected_apps=("$row"); return 0; }
+batch_uninstall_applications() { printf 'BATCH_CALLED\n'; exit 0; }
+printf '== by-name\n'
+( main WhatsApp < /dev/null )
+printf '== interactive\n'
+( main < /dev/null )
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"1. WhatsApp"*"== interactive"*"WhatsApp"*"BATCH_CALLED"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *$'\xe2\x80\x8e'* ]] || { printf '%s' "$output" | xxd | grep -B1 -A1 'e280 8e\|e2 808e' | head; return 1; }
+}
+
+@test "name sort ignores the invisible mark before WhatsApp" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TERM="xterm-256color" /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/ui/menu_paginated.sh"
+read_key() { echo "ENTER"; }
+lrm=$'\xe2\x80\x8e'
+MOLE_SELECTION_RESULT=""
+set +e
+MOLE_MENU_FILTER_NAMES="zoom"$'\n'"${lrm}aardvark" MOLE_MENU_SORT_MODE=name MOLE_MENU_SORT_REVERSE=false \
+    paginated_multi_select "T" "Zoom" "${lrm}Aardvark" > "$HOME/menu.out" 2> "$HOME/menu.err" < /dev/null
+rc=$?
+set -e
+# ENTER picks the first row: the marked Aardvark, index 1, once the mark no
+# longer sorts it after Zoom.
+printf 'rc=%s picked=%s\n' "$rc" "${MOLE_SELECTION_RESULT:-}"
+INNER
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"rc=0 picked=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "uninstall --list text NAME drops the invisible marks while UNINSTALL NAME and JSON keep them" {
+    cat > "$HOME/list-case.sh" << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+trap - EXIT INT TERM
+is_homebrew_available() { return 1; }
+scan_applications() { : > "$HOME/apps.list"; printf '%s\n' "$HOME/apps.list"; }
+load_applications() {
+    apps_data=("1700000000|/Applications/WhatsApp.app|"$'\xe2\x80\x8e'"WhatsApp|net.whatsapp.WhatsApp|240.9MB|2d ago|246681")
+}
+uninstall_list_apps
+INNER
+    # Text mode needs a terminal on stdout; a pty gives it one.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" python3 -I -c '
+import os, subprocess, sys
+master, slave = os.openpty()
+proc = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
+os.close(slave)
+out = b""
+while True:
+    try:
+        chunk = os.read(master, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+' /bin/bash --noprofile --norc "$HOME/list-case.sh"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # NAME starts the row clean; UNINSTALL NAME keeps the bytes so a copied
+    # value still matches exactly in `mo uninstall <name>`.
+    local row
+    row=$(printf '%s\n' "$output" | grep 'net.whatsapp.WhatsApp') || { echo "$output"; return 1; }
+    [[ "$row" == "WhatsApp "*" net.whatsapp.WhatsApp "*$'\xe2\x80\x8e'"WhatsApp "* ]] || { printf '%s' "$row" | xxd; return 1; }
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc "$HOME/list-case.sh"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *$'"name": "\xe2\x80\x8eWhatsApp"'* ]] || { echo "$output"; return 1; }
+}
+
 @test "uninstall_resolve_display_name keeps the unlocalized name without a language list (#1520)" {
     local app_path="$HOME/Applications/NoPrefs.app"
     _write_display_name_fixture "$app_path" "en" "NoPrefs Base" "zh-Hans=中文名"
@@ -4864,6 +5159,8 @@ set -euo pipefail
 
 trace_file="$HOME/selector-drain-trace.log"
 
+# The selector's width prescan renders names through log.sh's helper.
+source "$PROJECT_ROOT/lib/core/log.sh"
 source "$PROJECT_ROOT/lib/ui/app_selector.sh"
 
 apps_data=("1700000000|$HOME/Applications/TraceApp.app|TraceApp|com.example.TraceApp|1MB|Today|1024")
@@ -5693,13 +5990,18 @@ INNER
     rm -f "$apps_cache"
 }
 
-@test "uninstall main sets MOLE_UNINSTALL_WITH_DATA only with --with-data" {
+@test "uninstall main takes the data selection from its flags, never the environment" {
     run_uninstall_main_with_data_probe --with-data
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"with_data=1 delete_mode=trash"* ]] || return 1
 
-    # An inherited environment value never preselects data on its own.
+    # An inherited environment value never changes the selection: the default
+    # is the app's own identifier data, and --keep-data starts with none.
     run_uninstall_main_with_data_probe
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"with_data=own delete_mode=trash"* ]] || return 1
+
+    run_uninstall_main_with_data_probe --keep-data
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"with_data=0 delete_mode=trash"* ]] || return 1
 
@@ -6210,6 +6512,67 @@ EOF
     [[ "$output" == *"|Foo|"* ]] || return 1
     [[ "$output" == *"|Bar|"* ]] || return 1
     [[ "$output" != *"Foo Bar"* ]] || return 1
+}
+
+@test "match_apps_by_name takes the app whose name holds the joined words before matching each word" {
+    # zsh cannot pass "T3 Code (Beta)" unquoted, so `mo uninstall T3 Code`
+    # arrives as two words; "Code" alone also matched Xcode and CrommaCode.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|/Applications/T3 Code (Beta).app|T3 Code (Beta)|com.t3tools.t3code|584.3 MB|1000000|570572"
+	"1001|/Applications/Xcode.app|Xcode|com.apple.dt.Xcode|5.32 GB|1000001|5195312"
+	"1002|/Applications/CrommaCode.app|CrommaCode|ai.cromma.bees|132.6 MB|1000002|129492"
+)
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "T3" "Code"
+echo "count=${#selected_apps[@]}"
+printf 'sel=%s\n' "${selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"count=1"* ]] || return 1
+    [[ "$output" == *"|T3 Code (Beta)|"* ]] || return 1
+    [[ "$output" != *"|Xcode|"* ]] || return 1
+    [[ "$output" != *"|CrommaCode|"* ]] || return 1
+}
+
+@test "match_apps_by_name selects nothing for blank words" {
+    # A blank word is a substring of every name: `mo uninstall ""` put every
+    # installed app into one confirmation, and " " every name with a space.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+apps_data=(
+	"1000|/Applications/T3 Code (Beta).app|T3 Code (Beta)|com.t3tools.t3code|584.3 MB|1000000|570572"
+	"1001|/Applications/Xcode.app|Xcode|com.apple.dt.Xcode|5.32 GB|1000001|5195312"
+)
+selected_apps=()
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name ""
+echo "empty=${#selected_apps[@]}"
+match_apps_by_name " "
+echo "space=${#selected_apps[@]}"
+match_apps_by_name "" ""
+echo "two_empty=${#selected_apps[@]}"
+match_apps_by_name "" "Xcode"
+echo "with_name=${#selected_apps[@]}"
+printf 'sel=%s\n' "${selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"empty=0"* ]] || return 1
+    [[ "$output" == *"space=0"* ]] || return 1
+    [[ "$output" == *"two_empty=0"* ]] || return 1
+    [[ "$output" == *"with_name=1"* ]] || return 1
+    [[ "$output" == *"|Xcode|"* ]] || return 1
+    [[ "$output" != *"|T3 Code (Beta)|"* ]] || return 1
 }
 
 @test "batch uninstall reports an inconclusive Homebrew scan before any removal (#1579, #1580)" {
@@ -7479,7 +7842,20 @@ EOF
     # shellcheck disable=SC2016
     grep -Fq 'running_list+="$(_uninstall_display_text "${running_at_uninstall_apps[idx]}")"' "$PROJECT_ROOT/lib/uninstall/batch.sh" || return 1
     # shellcheck disable=SC2016
-    grep -Fq 'bg_list+="$(_uninstall_display_text "${background_items_warning_apps[idx]}")"' "$PROJECT_ROOT/lib/uninstall/batch.sh"
+    grep -Fq 'bg_list+="$(_uninstall_display_text "${background_items_warning_apps[idx]}")"' "$PROJECT_ROOT/lib/uninstall/batch.sh" || return 1
+    # shellcheck disable=SC2016
+    grep -Fq 'name=$(_uninstall_display_text "${item%%:*}")' "$PROJECT_ROOT/lib/uninstall/batch.sh" || return 1
+    # shellcheck disable=SC2016
+    grep -Fq 'ext_list+="$(_uninstall_display_text "${system_extension_warning_apps[idx]}")"' "$PROJECT_ROOT/lib/uninstall/batch.sh" || return 1
+    # Every spinner and echo -e line that names the app renders it through the
+    # helper (invisible marks, control bytes); comments are skipped, and zero
+    # matching sites means the gate no longer reads the code it guards.
+    local sites raw
+    sites=$(grep -nE '^[[:space:]]*(start_inline_spinner|echo -e) .*app_name' "$PROJECT_ROOT/lib/uninstall/batch.sh" | grep -E '\$\{?app_name([^_a-zA-Z]|$)' || true)
+    [[ $(printf '%s\n' "$sites" | grep -c .) -ge 6 ]] || { printf 'expected at least 6 render sites, got:\n%s\n' "$sites"; return 1; }
+    # shellcheck disable=SC2016
+    raw=$(printf '%s\n' "$sites" | sed 's/_uninstall_display_text "\$app_name"//g' | grep -E '\$\{?app_name([^_a-zA-Z]|$)' || true)
+    [[ -z "$raw" ]] || { printf 'raw app name reaches the terminal:\n%s\n' "$raw"; return 1; }
 }
 
 @test "batch uninstall without a terminal exits nonzero and removes nothing" {
