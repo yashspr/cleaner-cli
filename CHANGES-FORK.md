@@ -47,6 +47,7 @@ must be pushed so its corresponding source is public (GPL-3.0 §6).
 | `pristine-v0.5.0` | tw93/mole V1.70.0 + 7 (`70e2e3e7`) | upstream merge; `analyze --json`: the User Library row's 3-minute bound and storage, `--refresh` |
 | `pristine-v0.5.1` | tw93/mole V1.70.0 + 7 (`70e2e3e7`) | protected folders match without case; uninstalling Edge keeps to Edge's folders; notification cleanup keeps the last 30 days; `clean --json` lists each tool's own cleanup as a row that can be excluded |
 | `pristine-v0.6.0` | tw93/mole V1.76.0 (`bea2c138`) | upstream merge; under `--json`, uninstall keeps an app's settings and data unless `--with-data` is passed, and installer cleanup runs without a terminal |
+| `pristine-v0.7.0` | tw93/mole V1.76.0 (`bea2c138`) | `clean --only-from`: a real clean removes only the previewed, ticked rows; under `--json`, uninstall matches whole names, keeps XDG folders, skips `brew autoremove` and quits only the app's own processes; Never touch protects folders that hold a protected path (uninstall, optimize); `--exclude-from` paths match literally |
 
 Cutting a release:
 
