@@ -98,19 +98,22 @@ func measureInsightSize(ctx context.Context, path string) (int64, error) {
 }
 
 func measureInsightSizeWithPublication(ctx context.Context, path string, publication *scanPublication) (int64, error) {
-	home := os.Getenv("HOME")
-
-	if home != "" && path == filepath.Join(home, "Downloads") {
+	if isOldDownloadsOverviewPath(path) {
 		return measureOldDownloads(ctx, path, 90)
 	}
 
 	return measureOverviewSizeWithPublication(ctx, path, publication)
 }
 
+func isOldDownloadsOverviewPath(path string) bool {
+	home := os.Getenv("HOME")
+	return home != "" && path == filepath.Join(home, "Downloads")
+}
+
 // measureOldDownloads calculates total size of files in a directory
 // that haven't been modified in the given number of days.
 func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, duTimeout)
+	ctx, cancel := context.WithTimeout(ctx, overviewDuTimeout)
 	defer cancel()
 	var failures scanFailures
 	cutoff := time.Now().AddDate(0, 0, -daysOld)
@@ -120,6 +123,7 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 	if err != nil {
 		return 0, err
 	}
+	rootDevice := scanDeviceOf(dir)
 
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -139,8 +143,13 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 
 		if info.ModTime().Before(cutoff) {
 			if entry.IsDir() {
+				// du -x on a mount point measures the mounted volume, which
+				// is not part of Downloads.
+				if rootDevice.isOtherDevice(filepath.Join(dir, entry.Name()), info) {
+					continue
+				}
 				// Use du for directories.
-				size, err := getDirectorySizeFromDu(ctx, filepath.Join(dir, entry.Name()))
+				size, err := getDirectorySizeFromDuWithExcludeAndIgnores(ctx, filepath.Join(dir, entry.Name()), "", nil, overviewDuTimeout)
 				failures.record(err)
 				total += size
 			} else {

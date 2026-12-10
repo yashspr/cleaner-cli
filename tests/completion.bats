@@ -192,14 +192,17 @@ setup() {
 }
 
 @test "completion subcommand supports bash/zsh/fish" {
-	run "$PROJECT_ROOT/bin/completion.sh" bash
+	run "$PROJECT_ROOT/mole" completion bash
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"_mole_completions"* ]] || return 1
 
-	run "$PROJECT_ROOT/bin/completion.sh" zsh
+	run "$PROJECT_ROOT/mole" completion zsh
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"#compdef mole mo"* ]] || return 1
 
-	run "$PROJECT_ROOT/bin/completion.sh" fish
+	run "$PROJECT_ROOT/mole" completion fish
 	[ "$status" -eq 0 ]
+	[[ "$output" == *"__fish_mole_no_subcommand"* ]]
 }
 
 @test "completion fish includes explicit unattended purge consent" {
@@ -266,3 +269,18 @@ RC
 	[ ! -f "$HOME/.config/fish/completions/mo.fish" ]
 }
 
+@test "completion fish completes shell names only under completion subcommand" {
+	run "$PROJECT_ROOT/bin/completion.sh" fish
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+
+	local cmd shell_name expected
+	for cmd in mole mo; do
+		for shell_name in bash zsh fish; do
+			expected="complete -f -c $cmd -n \"__fish_seen_subcommand_from completion; and not __fish_seen_subcommand_from bash zsh fish\" -a $shell_name -d \"generate $shell_name completion\""
+			[[ "$output" == *"$expected"* ]] || return 1
+		done
+	done
+
+	! grep -qE 'complete .* -n .* -n ' <<< "$output" || return 1
+	[[ "$output" != *"__fish_see_subcommand_path"* ]]
+}

@@ -90,3 +90,42 @@ run_uninstall() {
     [[ "$output" != *'"type":"plan"'* ]] || return 1
     [[ -d "$APP" ]] || return 1
 }
+
+# The app's own settings and saved data stay unless --with-data is passed.
+# Since V1.76.0 upstream's default ticks data keyed by the bundle id ("own");
+# a GUI that offers "also remove its data" as an opt-in relies on
+# --json keeping it without the flag.
+@test "uninstall --json keeps the app's own data without --with-data, removes it with" {
+    local support="$HOME/Library/Application Support/$FIXTURE_BUNDLE_ID"
+    local prefs="$HOME/Library/Preferences/$FIXTURE_BUNDLE_ID.plist"
+    mkdir -p "$support" "$HOME/Library/Preferences"
+    printf 'settings' > "$support/state"
+    printf 'plist' > "$prefs"
+
+    run_uninstall --json --yes --permanent "$APP"
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *'"type":"summary","mode":"apps","dry_run":false,"removed":1,"failed":0'* ]] || return 1
+    [[ ! -e "$APP" ]] || return 1
+    [[ -f "$support/state" ]] || return 1
+    [[ -f "$prefs" ]] || return 1
+
+    mkdir -p "$APP/Contents/MacOS"
+    printf '#!/bin/sh\n' > "$APP/Contents/MacOS/PristineFixture"
+    chmod +x "$APP/Contents/MacOS/PristineFixture"
+    cat > "$APP/Contents/Info.plist" << PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>$FIXTURE_BUNDLE_ID</string>
+  <key>CFBundleName</key><string>PristineFixture</string>
+  <key>CFBundleExecutable</key><string>PristineFixture</string>
+</dict>
+</plist>
+PLIST
+    run_uninstall --json --yes --permanent --with-data "$APP"
+    [ "$status" -eq 0 ] || return 1
+    [[ ! -e "$APP" ]] || return 1
+    [[ ! -e "$support" ]] || return 1
+    [[ ! -e "$prefs" ]] || return 1
+}

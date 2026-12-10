@@ -897,10 +897,12 @@ EOF
 	run "$timeout_cmd" 3 env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 mole_source_installer
-run_install_probe_with_timeout 1 /bin/bash -c 'exit 0' || {
-	echo "UNEXPECTED_FAST_PROBE_FAILURE"
+fast_rc=0
+run_install_probe_with_timeout 1 /bin/bash -c 'exit 0' || fast_rc=$?
+if [[ $fast_rc -ne 0 ]]; then
+	echo "UNEXPECTED_FAST_PROBE_FAILURE rc=$fast_rc"
 	exit 1
-}
+fi
 if run_install_probe_with_timeout 0.1 /bin/bash -c 'trap "" TERM; sleep 5 & wait'; then
 	echo "UNEXPECTED_PROBE_SUCCESS"
 	exit 1
@@ -913,6 +915,36 @@ EOF
 	}
 	[[ "$output" != *"UNEXPECTED_FAST_PROBE_FAILURE"* ]] || return 1
 	[[ "$output" != *"UNEXPECTED_PROBE_SUCCESS"* ]]
+}
+
+@test "installer probes run the system perl, not a broken PATH shim (#2149)" {
+	# A plenv shim with no version selected: it never runs anything.
+	mole_test_fake_command perl 'echo "plenv: perl: command not found" >&2; exit 127'
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+# Stock macOS has no timeout binary, so every probe takes the perl branch.
+command() {
+	if [[ "${1:-}" == "-v" && ("${2:-}" == "gtimeout" || "${2:-}" == "timeout") ]]; then
+		return 1
+	fi
+	builtin command "$@"
+}
+probe_rc=0
+run_install_probe_with_timeout 5 /bin/echo PROBE_RAN || probe_rc=$?
+printf 'PROBE_RC=%s\n' "$probe_rc"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"PROBE_RAN"* ]] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"PROBE_RC=0"* ]]
 }
 
 @test "standalone installer cleans source temp under trailing-slash TMPDIR" {
@@ -1601,6 +1633,7 @@ git() {
 		bbbb V1.60.0 \
 		cccc V1.60.0-windows \
 		dddd V1.61.0-windows \
+		ffff V1.62.0-linux \
 		eeee v1.30.0-windows
 }
 get_latest_release_tag_from_git

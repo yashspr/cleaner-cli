@@ -22,6 +22,19 @@ func renderTerminalTooSmall(width, height int) string {
 		Render("Terminal too small. Enlarge the window to view status.")
 }
 
+var statusKeyHints = []string{"K Cat", "C Cores", "Esc/Q Quit"}
+
+// renderKeyHints drops hints from the front until the line fits, so the quit
+// key is the last to go. It returns "" when not even that fits.
+func renderKeyHints(width int) string {
+	for i := range statusKeyHints {
+		if line := strings.Join(statusKeyHints[i:], " | "); ansi.StringWidth(line) <= width {
+			return subtleStyle.Render(line)
+		}
+	}
+	return ""
+}
+
 var (
 	titleStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#C79FD7")).Bold(true)
 	subtleStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#737373"))
@@ -474,17 +487,13 @@ func renderMemoryCard(mem MemoryStatus, cardWidth int) cardData {
 			lines = append(lines, fmt.Sprintf("Avail  %s", humanBytes(mem.Available)))
 		}
 	}
-	// Memory pressure status.
-	if mem.Pressure != "" {
-		pressureStyle := okStyle
-		pressureText := "Status " + mem.Pressure
-		switch mem.Pressure {
-		case "warn":
-			pressureStyle = warnStyle
-		case "critical":
-			pressureStyle = dangerStyle
-		}
-		lines = append(lines, pressureStyle.Render(pressureText))
+	// Memory pressure status, only when it asks for attention: normal is the
+	// usual state and a line that always reads normal is noise.
+	switch mem.Pressure {
+	case "warn":
+		lines = append(lines, warnStyle.Render("Status warn"))
+	case "critical":
+		lines = append(lines, dangerStyle.Render("Status critical"))
 	}
 	return cardData{icon: iconMemory, title: "Memory", lines: lines}
 }
@@ -852,6 +861,9 @@ func renderBatteryCard(batts []BatteryStatus, thermal ThermalStatus, probed bool
 			subtleStyle.Render(placeholderValue),
 		)
 	} else if len(batts) == 0 {
+		if thermal.SystemPower > 0 {
+			lines = append(lines, fmt.Sprintf("Draw   %.1fW", thermal.SystemPower))
+		}
 		lines = append(lines, subtleStyle.Render("No battery"))
 	} else {
 		b := batts[0]
@@ -1068,15 +1080,18 @@ func colorizeTemp(t float64) string {
 	}
 }
 
+// formatRate picks the precision from the rounded value, so a rate just under
+// a boundary (0.996, 9.97) prints as "1.0 MB/s" or "10 MB/s" instead of
+// "1.00 MB/s" or "10.0 MB/s".
 func formatRate(mb float64) string {
 	if mb < 0.01 {
 		return "0 MB/s"
 	}
-	if mb < 1 {
-		return fmt.Sprintf("%.2f MB/s", mb)
+	if s := fmt.Sprintf("%.2f", mb); mb < 1 && s != "1.00" {
+		return s + " MB/s"
 	}
-	if mb < 10 {
-		return fmt.Sprintf("%.1f MB/s", mb)
+	if s := fmt.Sprintf("%.1f", mb); mb < 10 && s != "10.0" {
+		return s + " MB/s"
 	}
 	return fmt.Sprintf("%.0f MB/s", mb)
 }
@@ -1085,8 +1100,8 @@ func formatRateCompact(mb float64) string {
 	if mb < 0.01 {
 		return "0"
 	}
-	if mb < 10 {
-		return fmt.Sprintf("%.1f", mb)
+	if s := fmt.Sprintf("%.1f", mb); mb < 10 && s != "10.0" {
+		return s
 	}
 	return fmt.Sprintf("%.0f", mb)
 }

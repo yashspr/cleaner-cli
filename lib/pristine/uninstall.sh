@@ -42,16 +42,22 @@ pristine_uninstall_main_hook() {
 
     [[ "$PRISTINE_JSON" == "true" ]] || return 0
 
-    local list_mode=false app_count=0
+    local list_mode=false app_count=0 data_flag=false
     [[ "${MOLE_DRY_RUN:-0}" == "1" ]] && PRISTINE_UNINSTALL_DRY_RUN=true
     for arg in ${PRISTINE_UNINSTALL_ARGS[@]+"${PRISTINE_UNINSTALL_ARGS[@]}"}; do
         case "$arg" in
             --list) list_mode=true ;;
             --dry-run | -n) PRISTINE_UNINSTALL_DRY_RUN=true ;;
+            --with-data | --keep-data) data_flag=true ;;
             -*) ;;
             *) app_count=$((app_count + 1)) ;;
         esac
     done
+    # Under --json an app's settings and saved data go only with --with-data,
+    # as before V1.76.0. Upstream's default now ticks the data keyed by the
+    # bundle id; a caller can't untick it without a terminal, so --json
+    # starts from --keep-data unless a data flag was given.
+    [[ "$data_flag" == "true" ]] || PRISTINE_UNINSTALL_ARGS+=(--keep-data)
     if [[ "$list_mode" != "true" ]]; then
         if [[ $app_count -eq 0 ]]; then
             echo "uninstall --json needs --list or at least one app path / bundle id" >&2

@@ -78,6 +78,51 @@ setup() {
     [ "$occurrences" -eq 1 ]
 }
 
+@test "save_whitelist_patterns keeps the previous list when a write fails" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+list="$HOME/.config/mole/whitelist"
+save_whitelist_patterns "$HOME/.cache/kept-a" "$HOME/.cache/kept-b" "$HOME/.cache/kept-c"
+cp "$list" "$HOME/whitelist.before"
+# A write error part-way through the save, as on a full disk: any write that
+# carries this pattern fails.
+fail_pattern="$HOME/.cache/new-unwritable"
+echo() {
+    local arg
+    for arg in "$@"; do [[ "$arg" != "$fail_pattern" ]] || return 1; done
+    builtin echo "$@"
+}
+printf() {
+    local arg
+    for arg in "$@"; do [[ "$arg" != "$fail_pattern" ]] || return 1; done
+    builtin printf "$@"
+}
+rc=0
+save_whitelist_patterns "$HOME/.cache/new-ok" "$fail_pattern" || rc=$?
+unset -f echo printf
+[[ "$rc" -ne 0 ]] || exit 1
+cmp "$HOME/whitelist.before" "$list" || exit 1
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "save_whitelist_patterns writes through a dotfile link and keeps the mode" {
+    mkdir -p "$HOME/.config/mole" "$HOME/dotfiles"
+    printf '%s\n' '# old list' > "$HOME/dotfiles/mole-whitelist"
+    chmod 640 "$HOME/dotfiles/mole-whitelist"
+    ln -s ../../dotfiles/mole-whitelist "$WHITELIST_PATH"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+save_whitelist_patterns "$HOME/.cache/linked"
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -L "$WHITELIST_PATH" ]] || return 1
+    grep -qxF "$HOME/.cache/linked" "$HOME/dotfiles/mole-whitelist" || return 1
+    [ "$(/usr/bin/stat -f '%Lp' "$HOME/dotfiles/mole-whitelist")" = "640" ]
+}
+
 @test "load_whitelist falls back to defaults when config missing" {
     rm -f "$WHITELIST_PATH"
     HOME="$HOME" /bin/bash --noprofile --norc -c "source '$PROJECT_ROOT/lib/manage/whitelist.sh'; rm -f \"\$HOME/.config/mole/whitelist\"; load_whitelist; printf '%s\n' \"\${CURRENT_WHITELIST_PATTERNS[@]}\"" > "$HOME/current_whitelist.txt"
@@ -185,18 +230,141 @@ EOF
     [[ "$output" == *"custom=true"* ]] || { echo "$output"; return 1; }
 }
 
+report_finder_split_state() {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc -s -- "$@" << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/$1"
+shift
+"$@"
+has_metadata=false
+has_ds=false
+has_custom=false
+if [[ ${#WHITELIST_PATTERNS[@]} -gt 0 ]]; then
+    for p in "${WHITELIST_PATTERNS[@]}"; do
+        [[ "$p" == "$FINDER_METADATA_SENTINEL" ]] && has_metadata=true
+        [[ "$p" == "$DS_STORE_SENTINEL" ]] && has_ds=true
+        [[ "$p" == "$HOME/.cache/custom-keep/*" ]] && has_custom=true
+    done
+fi
+printf 'metadata=%s ds_store=%s custom=%s\n' "$has_metadata" "$has_ds" "$has_custom"
+EOF
+}
+
+@test "missing whitelist file defaults both .DS_Store and Finder metadata on" {
+    rm -f "$WHITELIST_PATH"
+    report_finder_split_state 'lib/core/common.sh' load_mole_whitelist "$HOME"
+    [ "$status" -eq 0 ] || { echo "shared: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=true"* ]] || { echo "shared: $output"; return 1; }
+    report_finder_split_state 'lib/manage/whitelist.sh' load_whitelist
+    [ "$status" -eq 0 ] || { echo "manage: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=true"* ]] || { echo "manage: $output"; return 1; }
+}
+
+@test "pre-split whitelist file keeps both .DS_Store and Finder metadata protections" {
+    mkdir -p "$(dirname "$WHITELIST_PATH")"
+    printf '%s\n' "$HOME/.cache/custom-keep/*" > "$WHITELIST_PATH"
+    report_finder_split_state 'lib/core/common.sh' load_mole_whitelist "$HOME"
+    [ "$status" -eq 0 ] || { echo "shared: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=true"* && "$output" == *"custom=true"* ]] || { echo "shared: $output"; return 1; }
+    report_finder_split_state 'lib/manage/whitelist.sh' load_whitelist
+    [ "$status" -eq 0 ] || { echo "manage: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=true"* && "$output" == *"custom=true"* ]] || { echo "manage: $output"; return 1; }
+}
+
+@test "post-split whitelist with both sentinels selected keeps both protections" {
+    mkdir -p "$(dirname "$WHITELIST_PATH")"
+    printf '%s\n' '# mole_whitelist_format=2' 'FINDER_METADATA' 'DS_STORE' "$HOME/.cache/custom-keep/*" > "$WHITELIST_PATH"
+    report_finder_split_state 'lib/core/common.sh' load_mole_whitelist "$HOME"
+    [ "$status" -eq 0 ] || { echo "shared: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=true"* && "$output" == *"custom=true"* ]] || { echo "shared: $output"; return 1; }
+    report_finder_split_state 'lib/manage/whitelist.sh' load_whitelist
+    [ "$status" -eq 0 ] || { echo "manage: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=true"* && "$output" == *"custom=true"* ]] || { echo "manage: $output"; return 1; }
+}
+
+@test "post-split whitelist with DS_STORE unselected stays off while FINDER_METADATA stays on" {
+    mkdir -p "$(dirname "$WHITELIST_PATH")"
+    printf '%s\n' '# mole_whitelist_format=2' 'FINDER_METADATA' "$HOME/.cache/custom-keep/*" > "$WHITELIST_PATH"
+    report_finder_split_state 'lib/core/common.sh' load_mole_whitelist "$HOME"
+    [ "$status" -eq 0 ] || { echo "shared: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=false"* && "$output" == *"custom=true"* ]] || { echo "shared: $output"; return 1; }
+    report_finder_split_state 'lib/manage/whitelist.sh' load_whitelist
+    [ "$status" -eq 0 ] || { echo "manage: $output"; return 1; }
+    [[ "$output" == *"metadata=true"* && "$output" == *"ds_store=false"* && "$output" == *"custom=true"* ]] || { echo "manage: $output"; return 1; }
+
+    # A second load must not revive .DS_Store protection after it was saved off.
+    report_finder_split_state 'lib/core/common.sh' load_mole_whitelist "$HOME"
+    [ "$status" -eq 0 ] || { echo "reload: $output"; return 1; }
+    [[ "$output" == *"ds_store=false"* ]] || { echo "reload: $output"; return 1; }
+}
+
+@test "post-split whitelist with FINDER_METADATA unselected stays off without reviving on reload" {
+    mkdir -p "$(dirname "$WHITELIST_PATH")"
+    printf '%s\n' '# mole_whitelist_format=2' 'DS_STORE' "$HOME/.cache/custom-keep/*" > "$WHITELIST_PATH"
+    report_finder_split_state 'lib/core/common.sh' load_mole_whitelist "$HOME"
+    [ "$status" -eq 0 ] || { echo "shared: $output"; return 1; }
+    [[ "$output" == *"metadata=false"* && "$output" == *"ds_store=true"* && "$output" == *"custom=true"* ]] || { echo "shared: $output"; return 1; }
+    report_finder_split_state 'lib/manage/whitelist.sh' load_whitelist
+    [ "$status" -eq 0 ] || { echo "manage: $output"; return 1; }
+    [[ "$output" == *"metadata=false"* && "$output" == *"ds_store=true"* && "$output" == *"custom=true"* ]] || { echo "manage: $output"; return 1; }
+}
+
+@test "load_mole_whitelist accepts the DS_STORE sentinel without requiring an absolute path" {
+    mkdir -p "$(dirname "$WHITELIST_PATH")"
+    printf '%s\n' '# mole_whitelist_format=2' 'DS_STORE' > "$WHITELIST_PATH"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+load_mole_whitelist "$HOME"
+has_ds=false
+for p in "${WHITELIST_PATTERNS[@]}"; do
+    [[ "$p" == "$DS_STORE_SENTINEL" ]] && has_ds=true
+done
+printf 'ds_store=%s\n' "$has_ds"
+if [[ ${#WHITELIST_WARNINGS[@]} -gt 0 ]]; then
+    printf 'warnings=%s\n' "${WHITELIST_WARNINGS[*]}"
+fi
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"ds_store=true"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Must be absolute path"* ]] || { echo "$output"; return 1; }
+}
+
+@test "whitelist inventory lists Finder metadata and .DS_Store as separate rows" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+get_all_cache_items
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Finder metadata|FINDER_METADATA|system_cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *".DS_Store|DS_STORE|system_cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Finder metadata, .DS_Store"* ]] || { echo "$output"; return 1; }
+}
+
+@test "save_whitelist_patterns writes the format 2 header" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+save_whitelist_patterns "$HOME/.cache/foo"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qxF '# mole_whitelist_format=2' "$WHITELIST_PATH" || { cat "$WHITELIST_PATH"; return 1; }
+    grep -qxF "$HOME/.cache/foo" "$WHITELIST_PATH" || return 1
+}
+
 @test "ensure_safety_whitelist_patterns is idempotent and preserves custom entries" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
-declare -a WHITELIST_PATTERNS=("$HOME/.cache/custom-keep/*" "$FINDER_METADATA_SENTINEL")
+declare -a WHITELIST_PATTERNS=("$HOME/.cache/custom-keep/*" "$HOME/Library/Caches/kitty")
 declare -a CURRENT_WHITELIST_PATTERNS=("${WHITELIST_PATTERNS[@]}")
 ensure_safety_whitelist_patterns
 ensure_safety_whitelist_patterns
 sentinel_count=0
 custom_count=0
 for p in "${WHITELIST_PATTERNS[@]}"; do
-    [[ "$p" == "$FINDER_METADATA_SENTINEL" ]] && sentinel_count=$((sentinel_count + 1))
+    [[ "$p" == "$HOME/Library/Caches/kitty" ]] && sentinel_count=$((sentinel_count + 1))
     [[ "$p" == "$HOME/.cache/custom-keep/*" ]] && custom_count=$((custom_count + 1))
 done
 # Every safety entry must appear exactly once after two calls, and the total
@@ -1320,4 +1488,45 @@ SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *"absence could not be verified"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"invalid path or broken link"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mo clean reads legacy Playwright and DeviceSupport rows the way the editor shows them (#2199)" {
+    mkdir -p "$HOME/.config/mole"
+    # shellcheck disable=SC2088
+    printf '%s\n' '# mole_whitelist_format=2' '~/Library/Caches/ms-playwright*' \
+        '~/Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*' > "$WHITELIST_PATH"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+load_mole_whitelist "$HOME"
+check() { if is_path_whitelisted "$1"; then echo "kept:$2"; else echo "cleanable:$2"; fi; }
+check "$HOME/Library/Caches/ms-playwright-mcp/mcp-abc/Default/Cache" mcp
+check "$HOME/Library/Caches/ms-playwright/chromium-1200" browsers
+check "$HOME/Library/Developer/Xcode/watchOS DeviceSupport/11.0/Symbols/System/Library/Caches/dyld" watchos
+check "$HOME/Library/Developer/Xcode/iOS DeviceSupport/18.0/Symbols/System/Library/Caches/dyld" ios
+SH
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"cleanable:mcp"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"kept:browsers"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"kept:watchos"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"kept:ios"* ]] || { echo "$output"; return 1; }
+}
+
+@test "load_whitelist migrates legacy ms-playwright wildcard entry to directory path" {
+    mkdir -p "$HOME/.config/mole"
+    # shellcheck disable=SC2088
+    printf '%s\n' '~/Library/Caches/ms-playwright*' > "$WHITELIST_PATH"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/whitelist.sh"
+load_whitelist clean
+printf '%s\n' "${CURRENT_WHITELIST_PATTERNS[@]}"
+SH
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"$HOME/Library/Caches/ms-playwright"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"ms-playwright*"* ]] || { echo "$output"; return 1; }
 }
