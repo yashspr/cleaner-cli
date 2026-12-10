@@ -83,7 +83,9 @@ pristine_parse_flags() {
         shift
     done
 
-    if [[ -n "$PRISTINE_EXCLUDE_FILE" && -n "$PRISTINE_ONLY_FILE" ]]; then
+    # clean takes both: --only-from is what may go, --exclude-from what must
+    # stay even inside a listed row (lib/pristine/clean_only.sh).
+    if [[ -n "$PRISTINE_EXCLUDE_FILE" && -n "$PRISTINE_ONLY_FILE" && "$command" != "clean" ]]; then
         echo "Use either --exclude-from or --only-from, not both" >&2
         exit 1
     fi
@@ -163,11 +165,21 @@ pristine_install_admin_policy() {
 
 # One "operation" event per REMOVED / TRASHED / SKIPPED / FAILED log line.
 # $1 names a variable holding the current section or app (may be empty).
+# A command may define pristine_operation_detail_hook ACTION PATH DETAIL to
+# change the detail (set _PRISTINE_OPERATION_DETAIL); the log file gets the
+# changed line too. FAILED lines are counted in PRISTINE_OPERATION_FAILED.
+PRISTINE_OPERATION_FAILED=0
 pristine_install_operation_events() {
     PRISTINE_OPERATION_CONTEXT_VAR="${1:-}"
     # shellcheck disable=SC2329  # Called by upstream code under its original name.
     pristine_wrap_function log_operation && log_operation() {
         if [[ -n "${3:-}" ]]; then
+            if declare -F pristine_operation_detail_hook > /dev/null 2>&1; then
+                local _PRISTINE_OPERATION_DETAIL="${4:-}"
+                pristine_operation_detail_hook "${2:-}" "$3" "${4:-}"
+                set -- "${1:-}" "${2:-}" "$3" "$_PRISTINE_OPERATION_DETAIL" "${@:5}"
+            fi
+            [[ "${2:-}" == "FAILED" ]] && PRISTINE_OPERATION_FAILED=$((PRISTINE_OPERATION_FAILED + 1))
             local action path detail context=""
             pristine_json_quote "${2:-UNKNOWN}"
             action="$PRISTINE_JQ"

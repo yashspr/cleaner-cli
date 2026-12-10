@@ -187,11 +187,29 @@ pristine_homebrew_row() {
     return 0
 }
 
+# pristine_clean_keeps PATH → 0 when a real clean must leave PATH alone: it is
+# whitelisted or excluded, or `clean --only-from` is in force and PATH isn't a
+# listed row or inside one (lib/pristine/clean_only.sh). Called before each
+# `tmutil delete` of an incomplete Time Machine backup, where upstream checks
+# no whitelist at all (the row could be seen but not kept).
+pristine_clean_keeps() {
+    local path="${1:-}"
+    if declare -F is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$path" "whitelist"
+        return 0
+    fi
+    declare -F pristine_only_sink_refuses > /dev/null 2>&1 || return 1
+    pristine_only_sink_refuses "$path"
+}
+
 # Real run: the Homebrew cleanup row was unticked (its Cellar is excluded, or a
 # whitelisted version sits in it), so `brew cleanup` doesn't run.
 pristine_homebrew_kept() {
     local cellar
     cellar=$(pristine_homebrew_cellar) || return 1
+    # Under clean --only-from the Cellar row itself must be listed
+    # (lib/pristine/clean_only.sh): brew cleanup can't be limited to paths.
+    local _PRISTINE_ONLY_STRICT=true
     is_path_whitelisted "$cellar" || return 1
     log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$cellar" "whitelist"
     return 0

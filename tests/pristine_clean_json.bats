@@ -88,7 +88,7 @@ assert_ndjson_only() {
 
     [ "$status" -eq 0 ] || return 1
     assert_ndjson_only "$output" || return 1
-    [[ "${lines[0]}" == *'"excluded_paths":1}' ]] || return 1
+    [[ "${lines[0]}" == *'"excluded_paths":1,"only_paths":0}' ]] || return 1
     [[ "$output" == *"{\"type\":\"item\",\"path\":\"$drop\",\"section\":\"User essentials\",\"size_kb\":"* ]] || return 1
     [[ "$output" != *"{\"type\":\"item\",\"path\":\"$keep\""* ]] || return 1
     [[ "$output" == *"{\"type\":\"operation\",\"action\":\"SKIPPED\",\"path\":\"$keep\",\"detail\":\"whitelist\""* ]] || return 1
