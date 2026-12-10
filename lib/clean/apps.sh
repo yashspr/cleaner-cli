@@ -695,7 +695,8 @@ scan_installed_apps() {
             # often undetermined or denied, and this probe then burns its
             # whole timeout on every scan; the perf line is what proves it.
             local osascript_started_at=$SECONDS
-            if command -v osascript > /dev/null 2>&1 &&
+            # pristine-fork: app runs skip System Events (an Automation prompt) and use lsappinfo below
+            if ! pristine_no_apple_events && command -v osascript > /dev/null 2>&1 &&
                 running_apps=$(run_with_timeout "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" osascript -e 'tell application "System Events" to get bundle identifier of every application process' 2> /dev/null); then
                 printf '%s\n' "$running_apps" | tr ',' '\n' |
                     sed -e 's/^ *//;s/ *$//' -e '/^$/d' -e '/^missing value$/d' > "$scan_tmp_dir/running.txt"
