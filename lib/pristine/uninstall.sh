@@ -113,6 +113,208 @@ pristine_uninstall_main_hook() {
         _pristine_orig__batch_render_summary "$@"
         pristine_uninstall_emit_summary
     }
+
+    [[ "$list_mode" == "true" ]] || pristine_uninstall_install_guards
+}
+
+# Guards for removal plans the review can't show or untick (see
+# CHANGES-FORK.md, 2026-12-10). --json only; the terminal keeps upstream's.
+pristine_uninstall_install_guards() {
+    # A folder that holds a Never touch path is kept whole (paths.sh).
+    PRISTINE_PROTECT_HOLDERS=1
+
+    # shellcheck disable=SC2329  # Called by upstream code under its original name.
+    pristine_wrap_function find_app_files && find_app_files() {
+        local _pristine_found _pristine_rc=0
+        _pristine_found=$(_pristine_orig_find_app_files "$@") || _pristine_rc=$?
+        [[ $_pristine_rc -eq 0 ]] || return "$_pristine_rc"
+        [[ -n "$_pristine_found" ]] || return 0
+        pristine_uninstall_filter_leftovers "${1:-}" "${2:-}" <<< "$_pristine_found"
+    }
+
+    # shellcheck disable=SC2329  # Called by upstream code under its original name.
+    pristine_wrap_function find_vendor_nested_app_paths && find_vendor_nested_app_paths() {
+        local _pristine_found _pristine_rc=0
+        _pristine_found=$(_pristine_orig_find_vendor_nested_app_paths "$@") || _pristine_rc=$?
+        [[ $_pristine_rc -eq 0 ]] || return "$_pristine_rc"
+        [[ -n "$_pristine_found" ]] || return 0
+        pristine_uninstall_whole_name_children "${1:-}" "${2:-}" <<< "$_pristine_found"
+    }
+
+    # shellcheck disable=SC2329  # Called by upstream code under its original name.
+    pristine_wrap_function _uninstall_data_preselect_holdback && _uninstall_data_preselect_holdback() {
+        pristine_uninstall_review_only "${1:-}" && return 0
+        _pristine_orig__uninstall_data_preselect_holdback "$@"
+    }
+
+    # shellcheck disable=SC2329  # Called by upstream code under its original name.
+    pristine_wrap_function force_kill_app && force_kill_app() {
+        pristine_uninstall_quit_bundle "$@"
+    }
+}
+
+# --- Leftovers that belong to another app ---------------------------------
+#
+# Upstream claims leftovers by loose name matches: an app named "Xcodes" took
+# Xcode's DerivedData (the toolchain blocks match /Xcode/ anywhere in the
+# name), and Chrome took the "Google/Chrome Canary" cache folder because it
+# starts with "Chrome". Under --json a toolchain cache goes only with the
+# toolchain itself, and a vendor folder's child must carry the app's whole
+# name. (When another build sharing the bundle id is installed, Chrome Canary
+# for Chrome, upstream's sibling guard already keeps every leftover.)
+
+# Toolchain caches find_app_files collects by a loose name match ("Xcodes"
+# matches /Xcode/). 0 when PATH is not one of them, or the app is that
+# toolchain by its bundle id (or, for Godot, by its whole name).
+pristine_uninstall_toolchain_path_owned() {
+    local path="$1" own="$2" name="$3"
+    case "$path" in
+        "$HOME/Library/Developer/Xcode/DerivedData" | "$HOME/Library/Developer/Xcode/"*" DeviceSupport" | \
+            "$HOME/Library/Developer/CoreSimulator/Caches" | "$HOME/.Xcode")
+            [[ "$own" == "com.apple.dt.xcode" ]]
+            return
+            ;;
+        "$HOME/.android/cache" | "$HOME/.android/build-cache" | "$HOME/.android/breakpad" | \
+            "$HOME/Library/Application Support/Google/AndroidStudio"*)
+            [[ "$own" == com.google.android.studio* || "$own" == com.jetbrains.android* ]]
+            return
+            ;;
+        "$HOME/.docker/buildx" | "$HOME/.docker/scan")
+            [[ "$own" == "com.docker.docker" ]]
+            return
+            ;;
+        "$HOME/Library/Application Support/Godot")
+            [[ "$own" == org.godotengine.godot* || "$name" == "Godot" ]]
+            return
+            ;;
+    esac
+    return 0
+}
+
+# find_app_files' list, minus toolchain caches that aren't this app's.
+# stdin: one path a line.
+pristine_uninstall_filter_leftovers() {
+    local bundle_id="$1" app_name="$2" own="" path
+    mole_is_reverse_dns_bundle_id "$bundle_id" && mole_ascii_lowercase own "$bundle_id"
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        if ! pristine_uninstall_toolchain_path_owned "$path" "$own" "$app_name"; then
+            debug_log "Leftover kept, it belongs to a toolchain this app isn't: $path"
+            continue
+        fi
+        printf '%s\n' "$path"
+    done
+}
+
+# A vendor folder's child ("Application Support/Google/<child>") is the app's
+# only when it carries the app's whole name or product token, not when it
+# merely starts with it: "Chrome Canary" and "Chrome Beta" aren't Chrome's.
+pristine_uninstall_whole_name_children() {
+    local bundle_id="$1" app_name="$2" pair product="" path leaf variant
+    if pair=$(_mole_uninstall_vendor_product_tokens "$bundle_id" 2> /dev/null); then
+        product="${pair#*|}"
+    fi
+    local -a variants=()
+    for variant in "$app_name" "${app_name// /}" "${app_name// /-}" "${app_name// /_}" "$product"; do
+        [[ -n "$variant" ]] || continue
+        mole_ascii_lowercase variant "$variant"
+        variants+=("$variant")
+    done
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        mole_ascii_lowercase leaf "${path##*/}"
+        for variant in ${variants[@]+"${variants[@]}"}; do
+            if [[ "$leaf" == "$variant" ]]; then
+                printf '%s\n' "$path"
+                break
+            fi
+        done
+    done
+}
+
+# Folders named only by the app's name under the home folder's XDG roots
+# (~/.config/<name>, ~/.cache/<name>, ~/.local/share/<name>): command-line
+# tools share these names ("Go" and ~/.config/go), so with --with-data they
+# are listed in the plan but not removed, like other data that may be another
+# program's. The app shows them as kept.
+pristine_uninstall_review_only() {
+    local path home
+    mole_ascii_lowercase path "${1%/}"
+    mole_ascii_lowercase home "$HOME"
+    case "$path" in
+        "$home"/.config/?* | "$home"/.cache/?* | "$home"/.local/share/?* | "$home"/.local/state/?*) return 0 ;;
+    esac
+    return 1
+}
+
+# --- Quitting the app ---------------------------------------------------
+#
+# Upstream quits a running app by its executable's name (pgrep/pkill -x), so
+# uninstalling one AppleScript applet quit every running "applet". Under
+# --json only processes whose executable is inside the bundle being removed
+# are asked to quit, then signalled. Returns 1 when one is still running.
+
+# The pid's executable as the kernel reports it (lsof's first text entry).
+pristine_process_executable() {
+    /usr/sbin/lsof -a -p "$1" -d txt -Fn 2> /dev/null | /usr/bin/awk '/^n/ { print substr($0, 2); exit }'
+}
+
+# Pids whose executable is inside the bundle. $1 the bundle as given, $2 its
+# real path; $3 the executable's name, to find processes started by a
+# relative path. Each candidate is checked against its real executable.
+pristine_uninstall_bundle_pids() {
+    local bundle="$1" real="$2" exec_name="$3" pid comm exe
+    local -a candidates=()
+    while read -r pid comm; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        if [[ "$comm" == "$bundle"/* || "$comm" == "$real"/* ||
+            (-n "$exec_name" && "${comm##*/}" == "$exec_name") ]]; then
+            candidates+=("$pid")
+        fi
+    done < <(/bin/ps -axww -o pid=,comm= 2> /dev/null)
+    for pid in ${candidates[@]+"${candidates[@]}"}; do
+        [[ "$pid" != "$$" ]] || continue
+        exe=$(pristine_process_executable "$pid")
+        [[ "$exe" == "$real"/* || "$exe" == "$bundle"/* ]] && printf '%s\n' "$pid"
+    done
+}
+
+pristine_uninstall_quit_bundle() {
+    local app_name="$1" app_path="${2:-}"
+    [[ "${MOLE_DRY_RUN:-0}" == "1" ]] && return 0
+    app_path="${app_path%/}"
+    [[ "$app_path" == /?* && -d "$app_path" ]] || return 0
+    local real exec_name="" plist="$app_path/Contents/Info.plist"
+    real=$(cd -P "$app_path" 2> /dev/null && pwd -P) || real="$app_path"
+    [[ -f "$plist" ]] && exec_name=$(/usr/bin/plutil -extract CFBundleExecutable raw "$plist" 2> /dev/null || true)
+
+    local pids
+    pids=$(pristine_uninstall_bundle_pids "$app_path" "$real" "$exec_name")
+    [[ -n "$pids" ]] || return 0
+
+    # Ask the app at this path to quit, so it can save its work.
+    if [[ "${MOLE_TEST_MODE:-0}" != "1" && "${MOLE_TEST_NO_AUTH:-0}" != "1" ]]; then
+        local target=""
+        mole_applescript_escape target "$real"
+        run_with_timeout "$MOLE_TIMEOUT_SHORT_QUERY_SEC" /usr/bin/osascript \
+            -e "tell application \"$target\" to quit" > /dev/null 2>&1 < /dev/null || true
+    fi
+    local signal pid tick
+    for signal in none TERM KILL; do
+        if [[ "$signal" != "none" ]]; then
+            for pid in $pids; do
+                # Checked again just before the signal: a pid can be reused.
+                [[ "$(pristine_process_executable "$pid")" == "$real"/* ]] && kill -s "$signal" "$pid" 2> /dev/null
+            done
+        fi
+        for ((tick = 0; tick < 20; tick++)); do
+            pids=$(pristine_uninstall_bundle_pids "$app_path" "$real" "$exec_name")
+            [[ -n "$pids" ]] || return 0
+            sleep 0.1
+        done
+    done
+    debug_log "$app_name is still running after quit, TERM and KILL"
+    return 1
 }
 
 pristine_uninstall_permanent_json() {

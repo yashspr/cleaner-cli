@@ -1421,6 +1421,7 @@ opt_shared_file_list_repair() {
         [[ -f "$sfl_file" ]] || continue
         # Skip recent-documents list (user data, not a cache)
         [[ "$sfl_file" == *"ApplicationRecentDocuments"* ]] && continue
+        pristine_sfl_unreadable "$sfl_file" && continue # pristine-fork
         if ! plutil -lint "$sfl_file" > /dev/null 2>&1; then
             local remove_rc=0
             if [[ "${MOLE_DRY_RUN:-0}" != "1" ]]; then
