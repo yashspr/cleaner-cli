@@ -91,6 +91,8 @@ pristine_optimize_install_wrappers() {
 
     [[ "$PRISTINE_JSON" == "true" ]] || return 0
     pristine_json_begin
+    # A folder that holds a Never touch path is kept whole (paths.sh).
+    PRISTINE_PROTECT_HOLDERS=1
     pristine_install_admin_policy
     pristine_install_operation_events PRISTINE_OPTIMIZE_CURRENT_TASK
 
@@ -122,14 +124,70 @@ pristine_optimize_install_wrappers() {
 
 pristine_optimize_run_task() {
     if [[ ${#PRISTINE_OPTIMIZE_SKIP[@]} -gt 0 ]] && pristine_path_listed "$1" "${PRISTINE_OPTIMIZE_SKIP[@]}"; then
-        # Record an outcome: main() refuses a run with a task missing.
-        optimize_task_start
-        opt_msg "Skipped (deselected): $(optimize_catalog_health_name_for "$1")"
-        optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_SKIPPED"
-        optimize_task_finish "$1"
+        pristine_optimize_record_skip "$1" "Skipped (deselected)"
+        return 0
+    fi
+    if [[ "$PRISTINE_JSON" == "true" ]] && pristine_optimize_task_protected "$1"; then
+        pristine_optimize_record_skip "$1" "Skipped (on your whitelist)"
         return 0
     fi
     _pristine_orig_execute_optimization "$@"
+}
+
+# Record an outcome: main() refuses a run with a task missing.
+pristine_optimize_record_skip() {
+    optimize_task_start
+    opt_msg "$2: $(optimize_catalog_health_name_for "$1")"
+    optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_SKIPPED"
+    optimize_task_finish "$1"
+}
+
+# The files a task changes that upstream doesn't check against the whitelist
+# or Never touch: database rows deleted, preferences written, caches reset.
+# One path a line; nothing for a task that checks its own targets.
+pristine_optimize_task_files() {
+    local prefs="$HOME/Library/Preferences" db=""
+    case "$1" in
+        notification_cleanup)
+            db=$(resolve_notification_center_db 2> /dev/null) || db=""
+            [[ -z "$db" ]] || printf '%s\n' "$db"
+            ;;
+        coreduet_cleanup)
+            printf '%s\n' "$HOME/Library/Application Support/Knowledge/knowledgeC.db"
+            ;;
+        prevent_network_dsstore)
+            printf '%s\n' "$prefs/com.apple.desktopservices.plist"
+            ;;
+        spotlight_orphan_rules_cleanup)
+            printf '%s\n' "$prefs/com.apple.Spotlight.plist"
+            ;;
+        legacy_overrides_audit)
+            printf '%s\n' "$prefs/.GlobalPreferences.plist" "$prefs/com.apple.frameworks.diskimages.plist"
+            ;;
+        cache_refresh)
+            # qlmanage -r resets all three, so one kept folder keeps the task.
+            printf '%s\n' "$HOME/Library/Caches/com.apple.QuickLook.thumbnailcache" \
+                "$HOME/Library/Caches/com.apple.iconservices.store" \
+                "$HOME/Library/Caches/com.apple.iconservices"
+            ;;
+    esac
+}
+
+# 0 when a file the task changes is on the whitelist or in Never touch.
+# Not should_protect_path: it also protects every com.apple.* file, which
+# these tasks are built to change.
+pristine_optimize_task_protected() {
+    local path
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        if pristine_path_protected "$path"; then
+            return 0
+        fi
+        if declare -F is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path"; then
+            return 0
+        fi
+    done < <(pristine_optimize_task_files "$1")
+    return 1
 }
 
 # A redirect on a function call keeps it in this shell, so the outcome arrays

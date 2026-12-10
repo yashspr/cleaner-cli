@@ -3617,7 +3617,7 @@ batch_uninstall_applications() {
     fi
 
     # Run brew autoremove silently in background to avoid interrupting UX.
-    if [[ $brew_apps_removed -gt 0 && "${MOLE_DRY_RUN:-0}" != "1" ]]; then
+    if [[ $brew_apps_removed -gt 0 && "${MOLE_DRY_RUN:-0}" != "1" && "${PRISTINE_JSON:-false}" != "true" ]]; then # pristine-fork
         # This background job never needs terminal input. Keeping its stdin
         # attached lets the Perl timeout fallback hand off the controlling tty
         # and suspend the foreground uninstall prompt with SIGTTIN.

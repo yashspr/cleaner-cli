@@ -68,11 +68,19 @@ _pristine_init_paths
 # pristine_path_protected PATH → 0 when PATH is a data directory or protected
 # folder, or inside one. Called from should_protect_path.
 #
+# With PRISTINE_PROTECT_HOLDERS=1 (set by `uninstall --json` and `optimize
+# --json`) a folder that holds a protected path is protected too: those
+# commands remove whole folders (an app's leftover folder, a .savedState, the
+# QuickLook cache), and removing the folder would take the protected path
+# with it. Clean keeps such folders through its own whitelist, so it doesn't
+# set this; its sweeps check broad roots such as ~/Library/Caches, which hold
+# the data directories.
+#
 # Case is ignored: macOS volumes are case-insensitive by default, and some
 # targets are built from an app's name rather than read from the disk, so
 # ".../Application Support/Obsidian" can name the folder a user protected as
 # ".../obsidian". On a case-sensitive volume this keeps a little more, which
-# is the safe side.
+# is the safe side. Paths compare as plain text, never as patterns.
 pristine_path_protected() {
     local path="${1%/}" root found=1 restore_case=0
     [[ -n "$path" && ${#PRISTINE_PROTECTED_ROOTS[@]} -gt 0 ]] || return 1
@@ -82,6 +90,10 @@ pristine_path_protected() {
     fi
     for root in "${PRISTINE_PROTECTED_ROOTS[@]}"; do
         if [[ "$path" == "$root" || "$path" == "$root"/* ]]; then
+            found=0
+            break
+        fi
+        if [[ "${PRISTINE_PROTECT_HOLDERS:-0}" == "1" && "$root" == "$path"/* ]]; then
             found=0
             break
         fi
@@ -194,5 +206,24 @@ pristine_homebrew_kept() {
     cellar=$(pristine_homebrew_cellar) || return 1
     is_path_whitelisted "$cellar" || return 1
     log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$cellar" "whitelist"
+    return 0
+}
+
+# pristine_sfl_unreadable FILE → 0 when, under --json, a shared file list
+# (Finder's favourites, recent items) can't be read. Optimize's repair removes
+# every list `plutil -lint` rejects, and lint rejects a list it can't open as
+# well as a damaged one: a list macOS's privacy protection hides from this
+# process is not damaged, and removing it loses the user's sidebar or recent
+# items. Only a list that reads in full and still fails lint is repaired.
+# Called from opt_shared_file_list_repair; outside --json, upstream's rule.
+pristine_sfl_unreadable() {
+    [[ "${PRISTINE_JSON:-false}" == "true" ]] || return 1
+    local file="$1"
+    if [[ -r "$file" ]] && /bin/cat -- "$file" > /dev/null 2>&1; then
+        return 1
+    fi
+    if declare -F log_operation > /dev/null 2>&1; then
+        log_operation "${MOLE_CURRENT_COMMAND:-optimize}" "SKIPPED" "$file" "unreadable shared file list"
+    fi
     return 0
 }

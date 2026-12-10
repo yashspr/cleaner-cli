@@ -149,6 +149,73 @@ pristine_exclude_via_whitelist() {
         fi
         [[ "$duplicate" == "true" ]] || WHITELIST_PATTERNS+=("$path")
     done
+    pristine_exclude_match_literally
+}
+
+# Mole reads whitelist entries as glob patterns, but the paths the app excludes
+# are literal: an unticked ".../Foo [1]" didn't keep what's inside it (an
+# entry with a glob character never protects its children), and ".../a*b"
+# also kept ".../aZZZb". is_path_whitelisted is wrapped so an excluded path,
+# the folders above it and everything inside it are matched as plain text
+# (case ignored, like the volume), and the rest of the whitelist goes to
+# upstream's check unchanged. Its own saved name, so purge's --only-from
+# wrapper can stack on top without recursing.
+declare -a _PRISTINE_WHITELIST_GLOBS=()
+_PRISTINE_WHITELIST_GLOBS_FOR=""
+
+pristine_exclude_match_literally() {
+    [[ ${#PRISTINE_EXCLUDE_PATHS[@]} -gt 0 ]] || return 0
+    declare -F _pristine_glob_orig_is_path_whitelisted > /dev/null 2>&1 && return 0
+    local body
+    body=$(declare -f is_path_whitelisted) || return 0
+    eval "_pristine_glob_orig_is_path_whitelisted${body#is_path_whitelisted}"
+    # shellcheck disable=SC2329  # Called by upstream code under its original name.
+    is_path_whitelisted() {
+        [[ -n "${1:-}" ]] || return 1
+        pristine_excluded_literally "$1" && return 0
+        pristine_whitelist_globs_refresh
+        local -a WHITELIST_PATTERNS=(${_PRISTINE_WHITELIST_GLOBS[@]+"${_PRISTINE_WHITELIST_GLOBS[@]}"})
+        _pristine_glob_orig_is_path_whitelisted "$@"
+    }
+}
+
+# 0 when PATH is an excluded path, a folder above one, or inside one.
+pristine_excluded_literally() {
+    local target="${1%/}" excluded found=1 restore_case=0
+    local one="/" two="//"
+    while [[ "$target" == *"$two"* ]]; do
+        target="${target//$two/$one}"
+    done
+    if ! shopt -q nocasematch; then
+        shopt -s nocasematch
+        restore_case=1
+    fi
+    for excluded in "${PRISTINE_EXCLUDE_PATHS[@]}"; do
+        excluded="${excluded%/}"
+        [[ -n "$excluded" && "$excluded" == /* ]] || continue
+        if [[ "$target" == "$excluded" || "$target" == "$excluded"/* || "$excluded" == "$target"/* ]]; then
+            found=0
+            break
+        fi
+    done
+    [[ $restore_case -eq 0 ]] || shopt -u nocasematch
+    return "$found"
+}
+
+# The whitelist minus the excluded paths, rebuilt when the whitelist changes
+# (clean's JetBrains Toolbox step narrows it for a while).
+pristine_whitelist_globs_refresh() {
+    local count=${#WHITELIST_PATTERNS[@]} pattern key
+    key="$count:${WHITELIST_PATTERNS[*]-}"
+    [[ "$key" != "$_PRISTINE_WHITELIST_GLOBS_FOR" ]] || return 0
+    _PRISTINE_WHITELIST_GLOBS=()
+    if [[ $count -gt 0 ]]; then
+        for pattern in "${WHITELIST_PATTERNS[@]}"; do
+            pristine_path_listed "$pattern" "${PRISTINE_EXCLUDE_PATHS[@]}" && continue
+            _PRISTINE_WHITELIST_GLOBS+=("$pattern")
+        done
+    fi
+    _PRISTINE_WHITELIST_GLOBS_FOR="$key"
 }
 
 # Without --admin, a --json run must never raise a password prompt: the
