@@ -1260,6 +1260,7 @@ clean_time_machine_failed_backups() {
                     debug_log "Keeping changed or active Time Machine candidate: $inprogress_file"
                     continue
                 fi
+                pristine_clean_keeps "$inprogress_file" && continue # pristine-fork
                 local tm_delete_timeout=""
                 local tm_delete_rc=0
                 tm_delete_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
@@ -1412,6 +1413,7 @@ clean_time_machine_failed_backups() {
                         debug_log "Keeping changed or active Time Machine candidate: $inprogress_file"
                         continue
                     fi
+                    pristine_clean_keeps "$inprogress_file" && continue # pristine-fork
                     local tm_delete_timeout=""
                     local tm_delete_rc=0
                     tm_delete_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \

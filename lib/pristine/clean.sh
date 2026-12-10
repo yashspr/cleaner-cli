@@ -6,23 +6,31 @@
 # is edited. Behaviour is added by wrapping upstream functions at runtime (see
 # pristine_wrap_function), so upstream can rewrite their bodies freely.
 #
-# Flags: --json, --exclude-from FILE, --admin (see lib/pristine/common.sh).
-# Deselection is modelled on Mole's own whitelist (pristine_exclude_via_whitelist):
-# the same guards that honour ~/.config/mole/whitelist in preview and in real
-# removal (safe_clean, safe_remove, record_dry_run_cleanup_target) honour it.
+# Flags: --json, --exclude-from FILE, --only-from FILE, --admin (see
+# lib/pristine/common.sh). Deselection is modelled on Mole's own whitelist
+# (pristine_exclude_via_whitelist): the same guards that honour
+# ~/.config/mole/whitelist in preview and in real removal (safe_clean,
+# safe_remove, record_dry_run_cleanup_target) honour it. --only-from is the
+# allow-list for a real run: nothing outside the listed preview rows is
+# removed (lib/pristine/clean_only.sh). The two may be combined.
 
 _PRISTINE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/pristine/common.sh
 source "$_PRISTINE_LIB_DIR/common.sh"
+# shellcheck source=lib/pristine/clean_only.sh
+source "$_PRISTINE_LIB_DIR/clean_only.sh"
 
 declare -a PRISTINE_CLEAN_ARGS=()
+# A section stopped at its time limit, so a preview may be missing rows.
+PRISTINE_CLEAN_TIME_LIMITED=false
 
 pristine_clean_main_hook() {
-    pristine_parse_flags clean "--json --admin --exclude-from" "$@"
+    pristine_parse_flags clean "--json --admin --exclude-from --only-from" "$@"
     PRISTINE_CLEAN_ARGS=(${PRISTINE_ARGS[@]+"${PRISTINE_ARGS[@]}"})
-    pristine_extend_help show_clean_help "--json --admin --exclude-from"
+    pristine_extend_help show_clean_help "--json --admin --exclude-from --only-from"
 
     pristine_exclude_via_whitelist
+    pristine_clean_only_install
 
     [[ "$PRISTINE_JSON" == "true" ]] && pristine_json_begin
     pristine_clean_install_wrappers
@@ -62,6 +70,13 @@ pristine_clean_install_wrappers() {
     pristine_install_operation_events CURRENT_SECTION
 
     # shellcheck disable=SC2329  # Called by upstream code under its original name.
+    pristine_wrap_function _mole_clean_section_budget_spent && _mole_clean_section_budget_spent() {
+        _pristine_orig__mole_clean_section_budget_spent "$@" || return 1
+        PRISTINE_CLEAN_TIME_LIMITED=true
+        return 0
+    }
+
+    # shellcheck disable=SC2329  # Called by upstream code under its original name.
     pristine_wrap_function start_section && start_section() {
         pristine_json_quote "${1:-}"
         pristine_json_emit "{\"type\":\"section\",\"name\":$PRISTINE_JQ}"
@@ -85,7 +100,7 @@ pristine_clean_emit_start() {
     if [[ -n "${EXTERNAL_VOLUME_TARGET:-}" ]]; then
         external=$(pristine_json_str "$EXTERNAL_VOLUME_TARGET")
     fi
-    pristine_json_emit "{\"type\":\"start\",\"schema_version\":$PRISTINE_JSON_SCHEMA_VERSION,\"command\":\"clean\",\"dry_run\":$(pristine_json_bool "${DRY_RUN:-false}"),\"system_clean\":$(pristine_json_bool "${SYSTEM_CLEAN:-false}"),\"external_volume\":$external,\"excluded_paths\":${#PRISTINE_EXCLUDE_PATHS[@]}}"
+    pristine_json_emit "{\"type\":\"start\",\"schema_version\":$PRISTINE_JSON_SCHEMA_VERSION,\"command\":\"clean\",\"dry_run\":$(pristine_json_bool "${DRY_RUN:-false}"),\"system_clean\":$(pristine_json_bool "${SYSTEM_CLEAN:-false}"),\"external_volume\":$external,\"excluded_paths\":${#PRISTINE_EXCLUDE_PATHS[@]},\"only_paths\":${#PRISTINE_ONLY_PATHS[@]}}"
 }
 
 # One "item" event per deduplicated preview row, from the same ledger that
@@ -156,5 +171,5 @@ pristine_clean_emit_summary() {
         preview_file=$(pristine_json_str "$CLEAN_PREVIEW_FINAL_FILE")
     fi
 
-    pristine_json_emit "{\"type\":\"summary\",\"dry_run\":$(pristine_json_bool "${DRY_RUN:-false}"),\"status\":\"$status\",\"exit_code\":$(pristine_json_int "$rc"),\"size_kb\":$(pristine_json_int "${total_size_cleaned:-0}"),\"size_partial\":$partial,\"items\":$(pristine_json_int "${files_cleaned:-0}"),\"categories\":$(pristine_json_int "${total_items:-0}"),\"system_clean\":$(pristine_json_bool "${SYSTEM_CLEAN:-false}"),\"permission_denied\":$(pristine_json_int "${MOLE_PERMISSION_DENIED_COUNT:-0}"),\"removal_timeouts\":$(pristine_json_int "${MOLE_CLEAN_REMOVAL_TIMEOUTS:-0}"),\"free_space_kb\":$(pristine_json_int "$free_kb"),\"preview_file\":$preview_file}"
+    pristine_json_emit "{\"type\":\"summary\",\"dry_run\":$(pristine_json_bool "${DRY_RUN:-false}"),\"status\":\"$status\",\"exit_code\":$(pristine_json_int "$rc"),\"size_kb\":$(pristine_json_int "${total_size_cleaned:-0}"),\"size_partial\":$partial,\"items\":$(pristine_json_int "${files_cleaned:-0}"),\"categories\":$(pristine_json_int "${total_items:-0}"),\"system_clean\":$(pristine_json_bool "${SYSTEM_CLEAN:-false}"),\"permission_denied\":$(pristine_json_int "${MOLE_PERMISSION_DENIED_COUNT:-0}"),\"removal_timeouts\":$(pristine_json_int "${MOLE_CLEAN_REMOVAL_TIMEOUTS:-0}"),\"free_space_kb\":$(pristine_json_int "$free_kb"),\"preview_file\":$preview_file,\"time_limited\":$(pristine_json_bool "$PRISTINE_CLEAN_TIME_LIMITED"),\"failed\":$(pristine_json_int "$PRISTINE_OPERATION_FAILED"),\"not_listed\":$(pristine_json_int "$PRISTINE_CLEAN_NOT_LISTED")}"
 }
