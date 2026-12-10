@@ -3010,6 +3010,11 @@ _mole_move_to_trash() {
     _mole_owned_path_still_valid "$path" \
         "$expected_file_sha256" "$expected_absent_path" \
         "$expected_parent" "$expected_parent_id" "$expected_target_id" || return $?
+    # pristine-fork: app runs move it through Foundation, not Finder (lib/pristine/paths.sh)
+    if pristine_no_apple_events; then
+        pristine_trash_with_foundation "$path"
+        return
+    fi
     run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
         osascript - "$path" > /dev/null 2>&1 << 'APPLESCRIPT'
 on run argv

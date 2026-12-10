@@ -13,6 +13,13 @@ set -euo pipefail
 # Brand the native admin-password dialog (lib/core/sudo.sh).
 export PRISTINE_DIALOG_TITLE="${PRISTINE_DIALOG_TITLE:-cleaner-cli}"
 
+# App mode, for every command (status included, which has no --json in the
+# app): no Apple Event to Finder or System Events where another way exists, so
+# macOS doesn't ask "… wants access to control Finder" for the app. See
+# pristine_no_apple_events (lib/pristine/paths.sh) and cmd/status/pristine_disk.go.
+# Set PRISTINE_APP_MODE=0 for upstream's behaviour.
+export PRISTINE_APP_MODE="${PRISTINE_APP_MODE:-1}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 command_name=""

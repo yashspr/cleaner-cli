@@ -245,3 +245,37 @@ pristine_sfl_unreadable() {
     fi
     return 0
 }
+
+# pristine_no_apple_events → 0 for a run the app started: `--json`, or any
+# command through the `pristine` entrypoint, which exports PRISTINE_APP_MODE=1.
+# Such a run sends no Apple Event where a way around one exists: macOS answers
+# the first event to Finder or System Events with "… wants access to control
+# Finder" in the app's name, which the app neither needs nor explains there.
+# Used by clean's running-apps check (lib/clean/apps.sh: lsappinfo only, no
+# System Events) and the Trash move (lib/core/file_ops.sh: Foundation, not
+# Finder). Asking an app to quit before it is uninstalled, and the login items
+# steps of uninstall and optimize, still use Apple Events (CHANGES-FORK.md).
+pristine_no_apple_events() {
+    [[ "${PRISTINE_JSON:-false}" == "true" || "${PRISTINE_APP_MODE:-0}" == "1" ]]
+}
+
+# pristine_trash_with_foundation PATH → move PATH to the Trash through
+# NSFileManager's trashItemAtURL, as Finder and macOS 15's /usr/bin/trash do,
+# so Put Back works; a symlink is moved, not what it points to. It runs inside
+# osascript's own process (JXA's Foundation bridge, as upstream resolves
+# Finder aliases in lib/clean/app_caches.sh), so no Apple Event is sent. The
+# path is passed as argv, never spliced into the script. Called from
+# _mole_move_to_trash in place of its `tell application "Finder" to delete`
+# fallback (no `trash` command on PATH, macOS 12–14) when
+# pristine_no_apple_events holds; upstream's identity checks have run just
+# before. Returns osascript's status (non-zero when the move failed). Test
+# runs (MOLE_TEST_MODE / MOLE_TEST_NO_AUTH) never reach the real Trash.
+pristine_trash_with_foundation() {
+    local path="${1:-}"
+    [[ "$path" == /* ]] || return 1
+    [[ "${MOLE_TEST_MODE:-0}" != "1" && "${MOLE_TEST_NO_AUTH:-0}" != "1" ]] || return 1
+    # shellcheck disable=SC2016 # `$` belongs to the JXA bridge, not Bash
+    local jxa_script='ObjC.import("Foundation"); function run(argv) { var url = $.NSURL.fileURLWithPath($(argv[0])); if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null)) throw new Error("trash failed"); return ""; }'
+    run_with_timeout "${MOLE_TIMEOUT_DISK_VERIFY_SEC:-30}" /usr/bin/osascript \
+        -l JavaScript -e "$jxa_script" "$path" > /dev/null 2>&1 < /dev/null
+}
